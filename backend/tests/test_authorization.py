@@ -3102,3 +3102,36 @@ def test_quiz_completion_and_pass_status_metadata(isolated_client):
     assert essay_attempts.json()['attempts'][0]['status'] == 'PENDING_REVIEW'
     assert essay_attempts.json()['attempts'][0]['passed'] is False
     assert essay_attempts.json()['attempts'][0]['passing_score'] == 50.0
+
+
+def test_timetable_parse_file_supports_start_time_end_time_and_vietnamese_weekdays(isolated_client):
+    import io
+    import openpyxl
+
+    client, ids, engine, tables = isolated_client
+    guardian = bearer(ids['guardian'], 'GUARDIAN', engine, tables)
+
+    wb = openpyxl.Workbook()
+    ws = wb.active
+    ws.title = 'StudyManager_Import'
+    ws.append(['day', 'title', 'start_time', 'end_time', 'subject', 'notes'])
+    ws.append(['Thứ Hai', 'Ôn Lịch sử và Địa lý', '19:30', '20:10', 'Lịch sử', 'Ghi chú'])
+    ws.append(['Thứ Tư', 'Luyện bài tập KHTN (Hóa)', '19:30', '19:50', 'Hóa', ''])
+    ws.append(['Chủ Nhật', 'Ôn bù & làm Quiz', '19:30', '20:10', 'Tổng hợp', ''])
+    ws.append([None, None, None, None, None, None])  # trailing blank row ignored
+    buf = io.BytesIO()
+    wb.save(buf)
+
+    res = client.post(
+        '/api/v1/timetable/parse-file',
+        headers=guardian,
+        files={'file': ('StudyManager_Import.xlsx', buf.getvalue(), 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet')},
+    )
+    assert res.status_code == 200
+    body = res.json()
+    assert body['errors'] == []
+    assert len(body['rows']) == 3
+    assert [r['weekday'] for r in body['rows']] == [0, 2, 6]
+    assert body['rows'][0]['start_at'] == '19:30'
+    assert body['rows'][0]['end_at'] == '20:10'
+    assert body['rows'][0]['title'] == 'Ôn Lịch sử và Địa lý'

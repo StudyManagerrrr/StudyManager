@@ -87,13 +87,13 @@ def utc_datetime(value):
  return parsed
 
 VIETNAMESE_WEEKDAYS={
- 't2':0,'thu2':0,'thứ hai':0,'thứ2':0,'mon':0,'monday':0,
- 't3':1,'thu3':1,'thứ ba':1,'thứ3':1,'tue':1,'tuesday':1,
- 't4':2,'thu4':2,'thứ tư':2,'thứ4':2,'wed':2,'wednesday':2,
- 't5':3,'thu5':3,'thứ năm':3,'thứ5':3,'thu':3,'thursday':3,
- 't6':4,'thu6':4,'thứ sáu':4,'thứ6':4,'fri':4,'friday':4,
- 't7':5,'thu7':5,'thứ bảy':5,'thứ7':5,'sat':5,'saturday':5,
- 'cn':6,'chu nhat':6,'chủ nhật':6,'sun':6,'sunday':6,
+ 't2':0,'thu2':0,'thuhai':0,'thu hai':0,'thứ hai':0,'thứhai':0,'thứ2':0,'mon':0,'monday':0,
+ 't3':1,'thu3':1,'thuba':1,'thu ba':1,'thứ ba':1,'thứba':1,'thứ3':1,'tue':1,'tuesday':1,
+ 't4':2,'thu4':2,'thutu':2,'thu tu':2,'thứ tư':2,'thứtư':2,'thứ4':2,'wed':2,'wednesday':2,
+ 't5':3,'thu5':3,'thunam':3,'thu nam':3,'thứ năm':3,'thứnăm':3,'thứ5':3,'thu':3,'thursday':3,
+ 't6':4,'thu6':4,'thusau':4,'thu sau':4,'thứ sáu':4,'thứsáu':4,'thứ6':4,'fri':4,'friday':4,
+ 't7':5,'thu7':5,'thubay':5,'thu bay':5,'thứ bảy':5,'thứbảy':5,'thứ7':5,'sat':5,'saturday':5,
+ 'cn':6,'chunhat':6,'chu nhat':6,'chủ nhật':6,'chủnhật':6,'sun':6,'sunday':6,
 }
 TIME_PATTERN=re.compile(r'(\d{1,2})[:hH]?(\d{0,2})')
 def parse_clock(value):
@@ -1094,10 +1094,12 @@ def _annotate_timetable_rows(rows,student_id):
 def _extract_tabular_timetable_rows(numbered_records):
  rows=[];errors=[]
  for number,record in numbered_records:
-  title=record.get('title') or record.get('subject') or record.get('môn') or record.get('subject_name')
-  start=record.get('start') or record.get('start_at') or record.get('bắt đầu') or record.get('giờ bắt đầu')
-  end=record.get('end') or record.get('end_at') or record.get('kết thúc') or record.get('giờ kết thúc')
-  location=record.get('location') or record.get('room') or record.get('phòng')
+  if not any(str(v).strip() for v in record.values() if v is not None):
+   continue
+  title=record.get('title') or record.get('tiêu đề') or record.get('nội dung') or record.get('subject') or record.get('môn') or record.get('môn học') or record.get('subject_name')
+  start=record.get('start') or record.get('start_at') or record.get('start_time') or record.get('start time') or record.get('from') or record.get('bắt đầu') or record.get('giờ bắt đầu') or record.get('thời gian bắt đầu')
+  end=record.get('end') or record.get('end_at') or record.get('end_time') or record.get('end time') or record.get('to') or record.get('kết thúc') or record.get('giờ kết thúc') or record.get('thời gian kết thúc')
+  location=record.get('location') or record.get('room') or record.get('phòng') or record.get('địa điểm')
   if not title or not start or not end:
    errors.append({'line':number,'message':'Missing title, start time or end time','source':''})
    continue
@@ -1109,7 +1111,12 @@ def _extract_tabular_timetable_rows(numbered_records):
    errors.append({'line':number,'message':'End time must be later than start time','source':''})
    continue
   weekday_value=record.get('weekday') or record.get('day') or record.get('thứ') or record.get('ngày')
-  weekday=VIETNAMESE_WEEKDAYS.get(str(weekday_value).strip().lower().replace(' ','')) if weekday_value else None
+  weekday=None
+  if weekday_value:
+   raw_day=' '.join(str(weekday_value).strip().lower().split())
+   weekday=VIETNAMESE_WEEKDAYS.get(raw_day)
+   if weekday is None:
+    weekday=VIETNAMESE_WEEKDAYS.get(raw_day.replace(' ',''))
   date_val=str(record.get('date') or record.get('ngày học') or '').strip() or None
   rows.append({'weekday':weekday,'date':date_val,'title':str(title).strip()[:200],'start_at':f'{s[0]:02d}:{s[1]:02d}','end_at':f'{e[0]:02d}:{e[1]:02d}','location':str(location).strip() or None if location is not None else None,'subject_id':None,'status':'ready'})
  return rows,errors
