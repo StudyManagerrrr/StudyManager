@@ -6,7 +6,7 @@ export default defineConfig({
   server: {
     allowedHosts: ['.trycloudflare.com'],
     proxy: {
-      '/api': { target: 'http://127.0.0.1:8765', changeOrigin: true },
+      '/api': { target: 'http://127.0.0.1:8765', changeOrigin: true, ws: true },
       '/health': { target: 'http://127.0.0.1:8765', changeOrigin: true },
     },
   },

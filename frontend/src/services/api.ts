@@ -15,6 +15,7 @@ export class ApiError extends Error {
     public readonly status: number,
     public readonly requestId?: string,
     public readonly details?: unknown,
+    public readonly path = '',
   ) {
     super(message);
     this.name = 'ApiError';
@@ -34,7 +35,7 @@ export function parseApiError(payload: any, status: number, requestId?: string, 
   );
   const message = error?.message || (typeof legacy === 'string' ? legacy : '');
   const details = error?.details ?? (Array.isArray(legacy) ? legacy : undefined);
-  return new ApiError(message, code, status, error?.request_id || requestId, details);
+  return new ApiError(message, code, status, error?.request_id || requestId, details, path);
 }
 
 function apiBase() { return import.meta.env.VITE_API_BASE_URL || '/api/v1'; }
@@ -74,7 +75,7 @@ export async function refreshAccessToken() {
   finally { refreshInFlight = null; }
 }
 
-export async function api(path: string, token: string, options: RequestInit = {}) {
+async function requestWithRefresh(path: string, token: string, options: RequestInit = {}) {
   let response = await request(path, token, options);
   if (response.status === 401 && !['/auth/login', '/auth/register', '/auth/refresh'].includes(path)) {
     try {
@@ -87,20 +88,58 @@ export async function api(path: string, token: string, options: RequestInit = {}
     }
     if (response.status === 401) authFailure?.();
   }
+  return response;
+}
+
+export async function api(path: string, token: string, options: RequestInit = {}) {
+  const response = await requestWithRefresh(path, token, options);
   return parseResponse(response, path);
+}
+
+function filenameFromDisposition(disposition: string | null): string | null {
+  if (!disposition) return null;
+  const utfMatch = disposition.match(/filename\*=UTF-8''([^;]+)/i);
+  if (utfMatch?.[1]) {
+    try { return decodeURIComponent(utfMatch[1].trim()); } catch { /* ignore */ }
+  }
+  const plainMatch = disposition.match(/filename="?([^";]+)"?/i);
+  return plainMatch?.[1]?.trim() || null;
+}
+
+export async function apiDownload(
+  path: string,
+  token: string,
+  fallbackFilename: string,
+): Promise<{ blob: Blob; filename: string }> {
+  const response = await requestWithRefresh(path, token, { method: 'GET' });
+  if (!response.ok) {
+    const payload = await response.json().catch(() => ({}));
+    throw parseApiError(payload, response.status, response.headers.get('X-Request-ID') || undefined, path);
+  }
+  const blob = await response.blob();
+  const filename = filenameFromDisposition(response.headers.get('Content-Disposition')) || fallbackFilename;
+  return { blob, filename };
 }
 
 export function localizedApiMessage(error: unknown, t: (key: string, values?: Record<string, string | number>) => string) {
   if (!(error instanceof ApiError)) return t('errors.UNKNOWN');
+  if (error.status === 404 && error.path === '/auth/students') return t('errors.STUDENT_ENDPOINT_NOT_FOUND');
   const key = `errors.${error.code}`;
   let message = t(key);
   if (message === key) message = t('errors.UNKNOWN');
   if (error.code.startsWith('VALIDATION_') && Array.isArray(error.details) && error.details.length) {
-    const detail = error.details[0] as { field?: string; code?: string };
+    const details = error.details as { field?: string; code?: string }[];
+    const detail = details[0];
     const fieldKey = detail.code === 'required' ? 'errors.VALIDATION_REQUIRED' :
       detail.code === 'format' ? 'errors.VALIDATION_INVALID_FORMAT' : key;
-    message = t(fieldKey, { field: detail.field || '' });
+    const localizeField = (field?: string) => {
+      if (!field) return '';
+      const translated = t(`validation.field.${field}`, {});
+      return translated.startsWith('validation.field.') ? field : translated;
+    };
+    const localizedField = localizeField(detail.field);
+    message = t(fieldKey, { field: localizedField || '' });
+    if (details.length > 1) message += ` (${details.map((item) => localizeField(item.field)).filter(Boolean).join(', ')})`;
   }
-  if (error.requestId) message += ` (${t('errors.requestId', { id: error.requestId })})`;
   return message;
 }

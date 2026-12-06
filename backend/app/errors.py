@@ -6,6 +6,12 @@ from typing import Any
 
 
 ERROR_MESSAGES: dict[str, dict[str, str]] = {
+    'AI_STORAGE_UNAVAILABLE': {'vi': 'Kho l\u01b0u tr\u1eef t\u00e0i li\u1ec7u AI ch\u01b0a s\u1eb5n s\u00e0ng. C\u1ea7n \u00e1p d\u1ee5ng migration ph\u00e1t tri\u1ec3n.', 'en': 'AI document storage is unavailable. Apply the development migration.'},
+    'SUBMISSION_STORAGE_UNAVAILABLE': {'vi': 'Kho l\u01b0u tr\u1eef b\u00e0i n\u1ed9p ch\u01b0a s\u1eb5n s\u00e0ng. C\u1ea7n \u00e1p d\u1ee5ng migration ph\u00e1t tri\u1ec3n.', 'en': 'Assignment submission storage is unavailable. Apply the development migration.'},
+    'PDF_EMPTY': {'vi': 'T\u1ec7p PDF kh\u00f4ng c\u00f3 d\u1eef li\u1ec7u.', 'en': 'The PDF file is empty.'},
+    'PDF_NO_TEXT': {'vi': 'T\u1ec7p PDF kh\u00f4ng c\u00f3 v\u0103n b\u1ea3n c\u00f3 th\u1ec3 tr\u00edch xu\u1ea5t.', 'en': 'The PDF file contains no extractable text.'},
+    'OCR_UNAVAILABLE': {'vi': 'D\u1ecbch v\u1ee5 nh\u1eadn d\u1ea1ng v\u0103n b\u1ea3n (OCR) ch\u01b0a \u0111\u01b0\u1ee3c c\u1ea5u h\u00ecnh ho\u1eb7c hi\u1ec7n kh\u00f4ng kh\u1ea3 d\u1ee5ng.', 'en': 'OCR service is not configured or is currently unavailable.'},
+    'OCR_FAILED': {'vi': 'Kh\u00f4ng th\u1ec3 \u0111\u1ecdc \u0111\u01b0\u1ee3c v\u0103n b\u1ea3n t\u1eeb h\u00ecnh \u1ea3nh.', 'en': 'Could not extract readable text from the image.'},
     'AUTH_INVALID_CREDENTIALS': {'vi': 'Email hoặc mật khẩu không chính xác.', 'en': 'Invalid email or password.'},
     'AUTH_UNAUTHORIZED': {'vi': 'Vui lòng đăng nhập để tiếp tục.', 'en': 'Please sign in to continue.'},
     'AUTH_FORBIDDEN': {'vi': 'Bạn không có quyền thực hiện thao tác này.', 'en': 'You are not allowed to perform this action.'},
@@ -99,6 +105,7 @@ def code_for_http(status: int, detail: Any) -> str:
         return 'AUTH_TOKEN_INVALID'
     if status == 403: return 'AUTH_FORBIDDEN'
     if status == 404:
+        if 'conversation' in text: return 'RESOURCE_NOT_FOUND'
         if 'quiz attempt' in text: return 'QUIZ_ATTEMPT_NOT_FOUND'
         if 'quiz' in text: return 'QUIZ_NOT_FOUND'
         if 'note' in text: return 'NOTE_NOT_FOUND'
@@ -122,8 +129,8 @@ def code_for_http(status: int, detail: Any) -> str:
         if status == 504: return 'AI_REQUEST_TIMEOUT'
         return 'AI_GENERATION_FAILED'
     if status == 503:
+        if 'submission storage' in text: return 'SUBMISSION_STORAGE_UNAVAILABLE'
         if 'configure ai' in text or 'ai_api_key' in text: return 'AI_CONFIGURATION_MISSING'
         if 'ai' in text: return 'AI_PROVIDER_UNAVAILABLE'
         return 'DATABASE_UNAVAILABLE'
-    if status == 404: return 'RESOURCE_NOT_FOUND'
     return 'INTERNAL_SERVER_ERROR' if status >= 500 else 'RESOURCE_CONFLICT'

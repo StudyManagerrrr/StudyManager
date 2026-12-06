@@ -13,3 +13,7 @@ storage/**
 *.sqlite3
 *.db
 .pytest_cache/
+*.log
+*-b5dafc3c3faf.json
+mana-*.json
+*service-account*.json

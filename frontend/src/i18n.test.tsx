@@ -62,4 +62,16 @@ describe('language preferences and localization', () => {
     expect(Object.values(vi).join(' ')).not.toMatch(/Ã|Â|â€|�/);
     expect(Object.values(en).join(' ')).not.toMatch(/Ã|Â|â€|�/);
   });
+
+  it('provides localized labels for student creation fields and password control', () => {
+    const settingsKeys = ['settings.usernameHintEmail', 'settings.studentPassword', 'settings.showPassword', 'settings.hidePassword'];
+    for (const key of settingsKeys) {
+      expect(vi[key]).toBeTruthy();
+      expect(en[key]).toBeTruthy();
+      expect(vi[key]).not.toBe(key);
+      expect(en[key]).not.toBe(key);
+    }
+    expect(vi['settings.showPassword']).toBe('Hiện mật khẩu');
+    expect(en['settings.showPassword']).toBe('Show password');
+  });
 });
