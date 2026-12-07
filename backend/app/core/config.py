@@ -19,6 +19,8 @@ class Settings(BaseSettings):
     webrtc_turn_urls: str = ''
     webrtc_turn_username: str = ''
     webrtc_turn_credential: str = ''
+    cloudflare_calls_app_id: str = ''
+    cloudflare_calls_api_token: str = ''
     pdf_storage_dir: Path = ROOT / 'storage' / 'private-pdf'
     pdf_max_upload_bytes: int = Field(default=20 * 1024 * 1024, ge=1024, le=100 * 1024 * 1024)
     pdf_max_pages: int = Field(default=300, ge=1, le=5000)

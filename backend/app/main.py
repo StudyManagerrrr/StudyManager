@@ -20,9 +20,12 @@ from app.services.ocr import OCRError,OCRService,OCRUnavailable,SUPPORTED_IMAGE_
 from app.services.pdf_context import PDFProcessingError,PrivatePDFStorage,extract_pdf_chunks_async,rank_pdf_chunks
 logging.basicConfig(level=settings.log_level)
 app=FastAPI(title='AI Learning Guardian API',version='1.0.0',docs_url='/api/docs')
-allowed_origins={settings.frontend_origin}
-if settings.app_env.lower() in {'development','dev','test'}:allowed_origins.update({'http://localhost:5173','http://127.0.0.1:5173'})
-app.add_middleware(CORSMiddleware,allow_origins=sorted(allowed_origins),allow_credentials=True,allow_methods=['GET','POST','PATCH','DELETE'],allow_headers=['Authorization','Content-Type','Idempotency-Key','Accept-Language','X-Request-ID'],expose_headers=['X-Request-ID'])
+def configured_allowed_origins():
+ origins={o.strip().rstrip('/') for o in settings.frontend_origin.split(',') if o.strip()}
+ if settings.app_env.lower() in {'development','dev','test'}:origins.update({'http://localhost:5173','http://127.0.0.1:5173'})
+ return origins
+allowed_origins=configured_allowed_origins()
+app.add_middleware(CORSMiddleware,allow_origins=sorted(allowed_origins),allow_credentials=True,allow_methods=['GET','POST','PUT','PATCH','DELETE'],allow_headers=['Authorization','Content-Type','Idempotency-Key','Accept-Language','X-Request-ID'],expose_headers=['X-Request-ID'])
 
 CAMERA_ROOMS={}
 CAMERA_LOCK=Lock()
@@ -465,8 +468,7 @@ def register_student(b:StudentRegistration,request:Request,u=Depends(current_use
 def refresh_session(request:Request,response:Response,refresh_token:str|None=Cookie(default=None,alias=REFRESH_COOKIE)):
  if not refresh_token:raise HTTPException(401,'Refresh session is required')
  origin=request.headers.get('origin')
- allowed={settings.frontend_origin}
- if settings.app_env.lower() in {'development','dev','test'}:allowed.update({'http://localhost:5173','http://127.0.0.1:5173'})
+ allowed=configured_allowed_origins()
  if origin and origin not in allowed:raise HTTPException(403,'Origin not allowed')
  try:
   claims=jwt.decode(refresh_token,settings.jwt_secret,algorithms=['HS256'])
@@ -1391,6 +1393,17 @@ def session_history(u=Depends(current_user),limit:int=100,student_id:str|None=No
   rows=c.execute(select(t,schedule.c.title.label('schedule_title'),subjects.c.name.label('subject_name')).select_from(t.outerjoin(schedule,t.c.schedule_id==schedule.c.id).outerjoin(subjects,schedule.c.subject_id==subjects.c.id)).where(t.c.student_id.in_(ids),t.c.ended_at.is_not(None)).order_by(t.c.started_at.desc()).limit(min(max(limit,1),100))).mappings().all()
  return [dict(row) for row in rows]
 
+@app.delete('/api/v1/study-sessions/{sid}')
+def delete_study_session(sid:str,u=Depends(current_user)):
+ t=tbl('study_sessions');ids=student_ids(u)
+ if not ids:raise HTTPException(404,'Study session not found')
+ with engine.begin() as c:
+  row=c.execute(select(t).where(t.c.id==sid,t.c.student_id.in_(ids)).limit(1)).mappings().first()
+  if not row:raise HTTPException(404,'Study session not found')
+  if row['ended_at'] is None:raise HTTPException(409,'Cannot delete an active study session')
+  c.execute(t.delete().where(t.c.id==sid,t.c.student_id==row['student_id']))
+ return {'id':sid,'deleted':True}
+
 @app.get('/api/v1/study-sessions/active/{student_id}')
 def active_session_for_student(student_id:str,u=Depends(current_user)):
  if u['role']!='GUARDIAN' or student_id not in student_ids(u):raise HTTPException(404,'Student not found')
@@ -1429,9 +1442,8 @@ def _camera_ice_servers():
 def _camera_origin_allowed(origin):
  if not origin:return True
  normalized=origin.rstrip('/')
- allowed={settings.frontend_origin.rstrip('/')}
+ allowed=configured_allowed_origins()
  if settings.app_env.lower() in {'development','dev','test'}:
-  allowed.update({'http://localhost:5173','http://127.0.0.1:5173'})
   if re.fullmatch(r'https?://(?:localhost|127\.0\.0\.1|\[::1\])(?::\d{1,5})?',normalized):return True
   if re.fullmatch(r'https://[a-z0-9-]+\.trycloudflare\.com',normalized,flags=re.I):return True
  return normalized in allowed
@@ -1489,6 +1501,7 @@ async def live_camera_signaling(websocket:WebSocket,session_id:str,token:str|Non
    room['peers'][peer_id]=peer
    joined_state=room['state']
    joined_consent=room['consent']
+   joined_cf_publish=room.get('cf_publish')
    publisher_present=role=='STUDENT' or 'STUDENT' in other_roles
    viewer_present=role=='GUARDIAN' or 'GUARDIAN' in other_roles
  if expired:
@@ -1496,7 +1509,7 @@ async def live_camera_signaling(websocket:WebSocket,session_id:str,token:str|Non
  for old_peer in replaced_peers:
   try:await old_peer['websocket'].close(code=4409,reason='Replaced by newer connection')
   except Exception:pass
- await _camera_send(peer,{'type':'joined','role':role,'state':joined_state,'consent':joined_consent,'peers':other_roles,'publisher_present':publisher_present,'viewer_present':viewer_present,'ice_servers':_camera_ice_servers()})
+ await _camera_send(peer,{'type':'joined','role':role,'state':joined_state,'consent':joined_consent,'peers':other_roles,'publisher_present':publisher_present,'viewer_present':viewer_present,'ice_servers':_camera_ice_servers(),'cf_calls_enabled':_cf_calls_enabled(),'cf_publish':joined_cf_publish})
  if role=='STUDENT' and 'GUARDIAN' in other_roles:
   await _camera_send(peer,{'type':'peer_joined','role':'GUARDIAN'})
  await _camera_broadcast(session_id,{'type':'peer_joined','role':role},exclude=peer_id)
@@ -1534,6 +1547,14 @@ async def live_camera_signaling(websocket:WebSocket,session_id:str,token:str|Non
     if role not in {'STUDENT','GUARDIAN'} or (role=='STUDENT' and not room['consent']) or set(payload)-{'candidate','sdpMid','sdpMLineIndex','usernameFragment'} or not isinstance(payload.get('candidate'),str) or len(payload['candidate'])>4096:
      await _camera_send(peer,{'type':'error','code':'ICE_CANDIDATE_INVALID'});continue
     await _camera_broadcast(session_id,{'type':'ice_candidate','candidate':payload},exclude=peer_id,target_role='GUARDIAN' if role=='STUDENT' else 'STUDENT')
+   elif signal.type=='video_frame':
+    frame=payload.get('frame')
+    if role!='STUDENT' or not room['consent'] or not isinstance(frame,str) or len(frame)>150000 or not frame.startswith('data:image/jpeg;base64,'):
+     continue
+    with CAMERA_LOCK:
+     if room['state']=='PAUSED':continue
+     if room['state'] in {'CONNECTING','DISCONNECTED'}:room['state']='LIVE'
+    await _camera_broadcast(session_id,{'type':'video_frame','frame':frame},exclude=peer_id,target_role='GUARDIAN')
    elif signal.type=='connection_state':
     if role!='STUDENT' or not room['consent'] or set(payload)!={'state'} or payload['state'] not in {'connecting','connected','disconnected','failed','closed'}:
      await _camera_send(peer,{'type':'error','code':'CONNECTION_STATE_INVALID'});continue
@@ -1551,7 +1572,7 @@ async def live_camera_signaling(websocket:WebSocket,session_id:str,token:str|Non
     await _camera_broadcast(session_id,{'type':'camera_state','state':'CONNECTING'})
    elif signal.type=='end':
     if role!='STUDENT':await _camera_send(peer,{'type':'error','code':'STUDENT_CONTROL_REQUIRED'});continue
-    with CAMERA_LOCK:room['consent']=False;room['state']='ENDED'
+    with CAMERA_LOCK:room['consent']=False;room['state']='ENDED';room['cf_publish']=None
     await _camera_broadcast(session_id,{'type':'camera_state','state':'ENDED'})
     break
    else:await _camera_send(peer,{'type':'error','code':'UNKNOWN_SIGNAL_TYPE'})
@@ -1567,6 +1588,7 @@ async def live_camera_signaling(websocket:WebSocket,session_id:str,token:str|Non
     same_role_remaining=any(existing['role']==role for existing in room['peers'].values())
     if role=='STUDENT' and not same_role_remaining:
      room['consent']=False
+     room['cf_publish']=None
      if room['state']!='ENDED':room['state']='DISCONNECTED'
     elif role=='GUARDIAN' and not same_role_remaining and room['state']=='LIVE':
      room['state']='DISCONNECTED'
@@ -1574,6 +1596,100 @@ async def live_camera_signaling(websocket:WebSocket,session_id:str,token:str|Non
     if not room['peers']:CAMERA_ROOMS.pop(session_id,None)
   if should_notify_disconnect:
    await _camera_broadcast(session_id,{'type':'peer_disconnected','role':role})
+
+def _cf_calls_enabled():
+ return bool(settings.cloudflare_calls_app_id and settings.cloudflare_calls_api_token)
+
+def _verify_camera_http_access(session_id:str,u:dict):
+ try:session=_camera_session(session_id)
+ except ValueError as exc:raise HTTPException(404,str(exc))
+ if u['role']=='STUDENT':
+  if session['student_id']!=u['id']:raise HTTPException(403,'Session does not belong to Student')
+  return session
+ if u['role']=='GUARDIAN':
+  with engine.connect() as c:
+   linked=c.execute(select(tbl('guardian_student_links').c.id).where(tbl('guardian_student_links').c.guardian_id==u['id'],tbl('guardian_student_links').c.student_id==session['student_id'],tbl('guardian_student_links').c.is_active==1)).first()
+  if not linked:raise HTTPException(403,'Student is outside Guardian family')
+  return session
+ raise HTTPException(403,'Role is not allowed')
+
+async def _cf_calls_request(method:str,path:str,body:dict|None=None):
+ if not _cf_calls_enabled():raise HTTPException(503,'Cloudflare Calls is not configured')
+ import httpx
+ url=f'https://rtc.live.cloudflare.com/v1/apps/{settings.cloudflare_calls_app_id}{path}'
+ headers={'Authorization':f'Bearer {settings.cloudflare_calls_api_token}'}
+ kwargs={'headers':headers}
+ if body is not None:
+  headers['Content-Type']='application/json'
+  kwargs['json']=body
+ try:
+  async with httpx.AsyncClient(timeout=httpx.Timeout(15.0,connect=5.0)) as client:
+   resp=await client.request(method,url,**kwargs)
+ except httpx.HTTPError as exc:
+  logging.error('Cloudflare Calls request failed: %s',type(exc).__name__)
+  raise HTTPException(502,'Cloudflare Calls service unavailable')
+ try:data=resp.json()
+ except Exception:data={}
+ if resp.status_code>=400 or data.get('errorCode'):
+  logging.warning('Cloudflare Calls API error status=%s body=%s',resp.status_code,str(data)[:300])
+  raise HTTPException(502,data.get('errorDescription') or 'Cloudflare Calls rejected request')
+ return data
+
+@app.post('/api/v1/live-camera/{session_id}/cf/sessions/new')
+async def cf_camera_new_session(session_id:str,request:Request,u=Depends(current_user)):
+ _verify_camera_http_access(session_id,u)
+ raw_body=await request.body()
+ payload=None
+ if raw_body and raw_body.strip():
+  try:parsed=json.loads(raw_body)
+  except Exception:parsed=None
+  if isinstance(parsed,dict) and parsed.get('sessionDescription'):
+   payload={'sessionDescription':parsed['sessionDescription']}
+ return await _cf_calls_request('POST','/sessions/new',payload)
+
+@app.post('/api/v1/live-camera/{session_id}/cf/publish')
+async def cf_camera_publish(session_id:str,body:dict,u=Depends(current_user)):
+ _verify_camera_http_access(session_id,u)
+ if u['role']!='STUDENT':raise HTTPException(403,'Only Student can publish live camera tracks')
+ cf_session_id=str(body.get('cf_session_id') or '').strip()
+ session_desc=body.get('sessionDescription')
+ tracks=body.get('tracks')
+ if not cf_session_id or not isinstance(session_desc,dict) or not isinstance(tracks,list) or not tracks:
+  raise HTTPException(422,'Invalid Cloudflare Calls publish payload')
+ result=await _cf_calls_request('POST',f'/sessions/{cf_session_id}/tracks/new',{'sessionDescription':session_desc,'tracks':tracks})
+ published_tracks=[{'trackName':str(item.get('trackName') or ''),'mid':item.get('mid')} for item in tracks if item.get('trackName')]
+ with CAMERA_LOCK:
+  room=CAMERA_ROOMS.setdefault(session_id,{'peers':{},'state':'LIVE','consent':True,'created_at':now().isoformat(),'expires_at':(now()+datetime.timedelta(hours=4)).isoformat()})
+  room['consent']=True
+  if room['state']!='PAUSED':room['state']='LIVE'
+  room['cf_publish']={'cf_session_id':cf_session_id,'tracks':published_tracks}
+  next_state=room['state']
+ await _camera_broadcast(session_id,{'type':'cf_tracks_ready','cf_session_id':cf_session_id,'tracks':published_tracks},target_role='GUARDIAN')
+ await _camera_broadcast(session_id,{'type':'camera_state','state':next_state},target_role='GUARDIAN')
+ return result
+
+@app.post('/api/v1/live-camera/{session_id}/cf/subscribe')
+async def cf_camera_subscribe(session_id:str,body:dict,u=Depends(current_user)):
+ _verify_camera_http_access(session_id,u)
+ if u['role']!='GUARDIAN':raise HTTPException(403,'Only Guardian can subscribe to live camera tracks')
+ cf_session_id=str(body.get('cf_session_id') or '').strip()
+ if not cf_session_id:raise HTTPException(422,'cf_session_id is required')
+ with CAMERA_LOCK:
+  room=CAMERA_ROOMS.get(session_id)
+  pub=room.get('cf_publish') if room else None
+ if not pub or not pub.get('cf_session_id') or not pub.get('tracks'):
+  raise HTTPException(404,'Student camera tracks are not published yet')
+ remote_tracks=[{'location':'remote','sessionId':pub['cf_session_id'],'trackName':tr['trackName']} for tr in pub['tracks']]
+ return await _cf_calls_request('POST',f'/sessions/{cf_session_id}/tracks/new',{'tracks':remote_tracks})
+
+@app.put('/api/v1/live-camera/{session_id}/cf/renegotiate')
+async def cf_camera_renegotiate(session_id:str,body:dict,u=Depends(current_user)):
+ _verify_camera_http_access(session_id,u)
+ cf_session_id=str(body.get('cf_session_id') or '').strip()
+ session_desc=body.get('sessionDescription')
+ if not cf_session_id or not isinstance(session_desc,dict):
+  raise HTTPException(422,'Invalid Cloudflare Calls renegotiate payload')
+ return await _cf_calls_request('PUT',f'/sessions/{cf_session_id}/renegotiate',{'sessionDescription':session_desc})
 @app.get('/api/v1/dashboard/{role}')
 def dashboard(role:str,u=Depends(current_user)):
  requested_role=role.upper()

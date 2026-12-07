@@ -14,8 +14,9 @@ import {
 import { useNotifications, useConfirm } from './notifications';
 import {
   answerGuardianPeerOffer, attachMediaStream, cameraErrorKey, closePeerConnection,
-  flushPendingIceCandidates, negotiateStudentPeerOffer, queueOrAddIceCandidate,
-  sendSignal, setReceiverTracksEnabled, setStreamVideoEnabled, stopStream, websocketUrl, type CameraState,
+  flushPendingIceCandidates, negotiateStudentPeerOffer, publishStudentCloudflareCalls,
+  queueOrAddIceCandidate, sendSignal, setReceiverTracksEnabled, setStreamVideoEnabled,
+  stopStream, subscribeGuardianCloudflareCalls, websocketUrl, type CameraState,
 } from './liveCamera';
 import {
   createPresenceTracker, registerUnloadSessionGuard, sampleVideoPresence,
@@ -74,11 +75,11 @@ function ApiErrorDetails({ error, t }: { error: unknown; t: (key: string, values
   </details>;
 }
 
+const SHOW_SESSION_SCHEDULE_PICKER = false;
+
 const allNav = [
   ['common.nav.dashboard', LayoutDashboard, 'dashboard', ['GUARDIAN', 'STUDENT']],
   ['sessions.title', Clock3, 'sessions', ['GUARDIAN', 'STUDENT']],
-  ['common.nav.schedules', CalendarDays, 'schedules', ['GUARDIAN', 'STUDENT']],
-  ['common.nav.assignments', ClipboardCheck, 'assignments', ['GUARDIAN', 'STUDENT']],
   ['common.nav.subjects', BookOpen, 'subjects', ['GUARDIAN', 'STUDENT']],
   ['common.nav.materials', FileText, 'materials', ['GUARDIAN', 'STUDENT']],
   ['common.nav.ai', Brain, 'ai', ['GUARDIAN', 'STUDENT']],
@@ -134,6 +135,8 @@ export default function App() {
   const [subjects, setSubjects] = useState<any[]>([]);
   const [activeSession, setActiveSession] = useState<any>(null);
   const [sessionHistory, setSessionHistory] = useState<any[]>([]);
+  const [selectedSessionIds, setSelectedSessionIds] = useState<string[]>([]);
+  const [bulkDeletingSessions, setBulkDeletingSessions] = useState(false);
   const [sessionClock, setSessionClock] = useState(0);
   const [sessionScheduleId, setSessionScheduleId] = useState('');
   const [cameraConsentOpen, setCameraConsentOpen] = useState(false);
@@ -286,7 +289,7 @@ export default function App() {
   }, [page, token, user]);
 
   useEffect(() => {
-    if (!token || !user || user.role !== 'GUARDIAN' || !['assignments', 'subjects', 'schedules', 'quizzes', 'analytics', 'materials'].includes(page)) return;
+    if (!token || !user || user.role !== 'GUARDIAN' || !['assignments', 'subjects', 'sessions', 'schedules', 'quizzes', 'analytics', 'materials'].includes(page)) return;
     Promise.all([api('/relationships', token), api('/subjects', token)])
       .then(([linkedStudents, linkedSubjects]) => { setStudents(linkedStudents); setSubjects(linkedSubjects); })
       .catch((e) => setError(e));
@@ -340,6 +343,46 @@ export default function App() {
       attachMediaStream(cameraVideo.current, cameraStream.current, { muted: true });
     }
   }, [user, cameraEnabled, page, activeSession]);
+
+  useEffect(() => {
+    if (user?.role !== 'STUDENT' || !cameraEnabled || !cameraViewerPresent || cameraState === 'PAUSED' || cameraState === 'ENDED') {
+      return;
+    }
+    const canvas = document.createElement('canvas');
+    const ctx = canvas.getContext('2d');
+    if (!ctx) return;
+    const timer = window.setInterval(() => {
+      const socket = cameraSocket.current;
+      const video = cameraVideo.current;
+      if (!cameraActiveRef.current || !socket || socket.readyState !== WebSocket.OPEN || !video) return;
+      if (cameraStateRef.current === 'PAUSED' || cameraStateRef.current === 'ENDED') return;
+      const peer = cameraPeer.current;
+      const webrtcLive = Boolean(
+        peer
+        && (peer.connectionState === 'connected' || peer.iceConnectionState === 'connected' || peer.iceConnectionState === 'completed'),
+      );
+      if (webrtcLive) return;
+      if (socket.bufferedAmount > 120000) return;
+      const vw = video.videoWidth;
+      const vh = video.videoHeight;
+      if (!vw || !vh) return;
+      const targetWidth = Math.min(480, vw);
+      const targetHeight = Math.max(1, Math.round((vh * targetWidth) / vw));
+      if (canvas.width !== targetWidth || canvas.height !== targetHeight) {
+        canvas.width = targetWidth;
+        canvas.height = targetHeight;
+      }
+      ctx.drawImage(video, 0, 0, targetWidth, targetHeight);
+      const frame = canvas.toDataURL('image/jpeg', 0.55);
+      if (frame.length <= 145000) {
+        sendSignal(socket, { type: 'video_frame', payload: { frame } });
+        if (cameraStateRef.current !== 'LIVE') {
+          updateCameraState('LIVE');
+        }
+      }
+    }, 350);
+    return () => window.clearInterval(timer);
+  }, [user?.role, cameraEnabled, cameraViewerPresent, cameraState]);
 
   useEffect(() => {
     const isStudentWithSession = user?.role === 'STUDENT'
@@ -569,7 +612,7 @@ export default function App() {
       await api(editing ? `/${endpoint}/${form.id}` : `/${endpoint}`, token, { method: editing ? 'PATCH' : 'POST', body: JSON.stringify({ data: payload }) });
       setModal('');
       setForm({});
-      setPage(endpoint);
+      setPage(endpoint === 'schedules' ? 'sessions' : endpoint);
       if (endpoint === 'schedules') {
         setScheduleRefreshKey((current) => current + 1);
       } else {
@@ -729,6 +772,42 @@ export default function App() {
     const [active, history] = await Promise.all([api('/study-sessions/active', token), api('/study-sessions/history', token)]);
     setActiveSession(active);
     setSessionHistory(history);
+    setSelectedSessionIds((prev) => prev.filter((id) => Array.isArray(history) && history.some((item: any) => item.id === id)));
+  }
+
+  async function deleteSessionItem(sessionId: string) {
+    if (!await confirm('Bạn có chắc chắn muốn xóa phiên học này không?', 'Xóa phiên học')) return;
+    setBulkDeletingSessions(true);
+    try {
+      await api(`/study-sessions/${encodeURIComponent(sessionId)}`, token, { method: 'DELETE' });
+      setSelectedSessionIds((prev) => prev.filter((id) => id !== sessionId));
+      await syncSessions();
+      notify('success', 'Đã xóa phiên học.');
+    } catch (e) {
+      setError(e);
+    } finally {
+      setBulkDeletingSessions(false);
+    }
+  }
+
+  async function bulkDeleteSelectedSessions() {
+    if (!selectedSessionIds.length) return;
+    if (!await confirm(`Bạn có chắc chắn muốn xóa nhanh ${selectedSessionIds.length} phiên học đã chọn không?`, 'Xóa nhiều phiên học')) return;
+    setBulkDeletingSessions(true);
+    try {
+      const results = await Promise.allSettled(
+        selectedSessionIds.map((id) => api(`/study-sessions/${encodeURIComponent(id)}`, token, { method: 'DELETE' })),
+      );
+      const deletedCount = results.filter((r) => r.status === 'fulfilled').length;
+      setSelectedSessionIds([]);
+      await syncSessions();
+      if (deletedCount > 0) notify('success', `Đã xóa ${deletedCount} phiên học.`);
+      if (deletedCount < results.length) notify('warning', `${results.length - deletedCount} phiên học không thể xóa.`);
+    } catch (e) {
+      setError(e);
+    } finally {
+      setBulkDeletingSessions(false);
+    }
   }
 
   async function startStudy() {
@@ -755,6 +834,26 @@ export default function App() {
     pendingIce.current = [];
     const socket = new WebSocket(websocketUrl(sessionId, token));
     cameraSocket.current = socket;
+    let useCloudflareCalls = false;
+    const publishToCloudflare = async () => {
+      if (!cameraActiveRef.current || !cameraStream.current || cameraSocket.current !== socket) return;
+      try {
+        await publishStudentCloudflareCalls({
+          sessionId,
+          token,
+          stream: cameraStream.current,
+          peerRef: cameraPeer,
+          apiFn: api,
+          isActive: () => cameraActiveRef.current && cameraSocket.current === socket,
+          isPaused: () => cameraStateRef.current === 'PAUSED',
+          onStateChange: updateCameraState,
+        });
+      } catch {
+        if (cameraSocket.current === socket && cameraActiveRef.current) {
+          setCameraError('');
+        }
+      }
+    };
     const negotiateOffer = async () => {
       if (!cameraActiveRef.current || !cameraStream.current || cameraSocket.current !== socket) return;
       try {
@@ -788,17 +887,25 @@ export default function App() {
         setCameraViewerPresent(true);
         setCameraError('');
         if (cameraActiveRef.current && cameraStateRef.current !== 'PAUSED') {
-          await negotiateOffer();
+          if (useCloudflareCalls) {
+            const pc = cameraPeer.current;
+            const alreadyLive = Boolean(pc && (pc.connectionState === 'connected' || pc.iceConnectionState === 'connected' || pc.iceConnectionState === 'completed'));
+            if (!alreadyLive) await publishToCloudflare();
+          } else {
+            await negotiateOffer();
+          }
         }
       }
       if (message.type === 'peer_disconnected' && message.role === 'GUARDIAN') {
         cameraViewerPresentRef.current = false;
         setCameraViewerPresent(false);
-        closePeerConnection(cameraPeer.current);
-        cameraPeer.current = null;
-        pendingIce.current = [];
-        if (cameraStateRef.current !== 'PAUSED' && cameraStateRef.current !== 'ENDED') {
-          updateCameraState('CONNECTING');
+        if (!useCloudflareCalls) {
+          closePeerConnection(cameraPeer.current);
+          cameraPeer.current = null;
+          pendingIce.current = [];
+          if (cameraStateRef.current !== 'PAUSED' && cameraStateRef.current !== 'ENDED') {
+            updateCameraState('CONNECTING');
+          }
         }
       }
       if (message.type === 'camera_state') {
@@ -823,6 +930,7 @@ export default function App() {
       if (message.type === 'error') setCameraError('camera.signalingError');
       if (message.type === 'joined') {
         cameraIceServers.current = message.ice_servers || [];
+        useCloudflareCalls = Boolean(message.cf_calls_enabled);
         const hasViewer = Boolean(
           message.viewer_present
           || message.guardian_present
@@ -835,8 +943,8 @@ export default function App() {
         sendSignal(socket, { type: 'consent', payload: { granted: true } });
         if (cameraStateRef.current === 'PAUSED') {
           sendSignal(socket, { type: 'pause', payload: {} });
-        } else {
-          await negotiateOffer();
+        } else if (useCloudflareCalls) {
+          await publishToCloudflare();
         }
       }
       if (message.type === 'answer' && cameraPeer.current && cameraPeer.current.signalingState !== 'closed') {
@@ -1256,6 +1364,9 @@ export default function App() {
                   setLoading(false);
                   return;
                 }
+                if (page === 'sessions') {
+                  setScheduleRefreshKey((current) => current + 1);
+                }
                 if (page === 'analytics') {
                   setAnalyticsRefreshKey((current) => current + 1);
                   setLoading(false);
@@ -1275,10 +1386,10 @@ export default function App() {
                 if (user.role === 'GUARDIAN' && page === 'monitoring') void loadGuardianMonitoringSessions(token).catch(() => undefined);
                 api(path, token).then(setData).catch((e) => page === 'dashboard' ? setDashboardError(e) : setError(e)).finally(() => setLoading(false));
               }}><RefreshCw size={16} /> {t('common.refresh')}</button>
-              {user.role === 'GUARDIAN' && page !== 'dashboard' && ['assignments', 'schedules', 'subjects'].includes(page) && (
+              {user.role === 'GUARDIAN' && page !== 'dashboard' && ['assignments', 'sessions', 'schedules', 'subjects'].includes(page) && (
                 <button className="primary" type="button" onClick={() => {
-                  setModal(page === 'schedules' ? 'schedule' : page === 'subjects' ? 'subject' : 'assignment');
-                  setForm(page === 'schedules' && scheduleStudentId ? { student_id: scheduleStudentId } : {});
+                  setModal(page === 'sessions' || page === 'schedules' ? 'schedule' : page === 'subjects' ? 'subject' : 'assignment');
+                  setForm((page === 'sessions' || page === 'schedules') && scheduleStudentId ? { student_id: scheduleStudentId } : {});
                   setModalError(null);
                   setModalValidation('');
                 }}>
@@ -1297,7 +1408,7 @@ export default function App() {
           {user.role === 'STUDENT' && page === 'dashboard' && (
             <section className="panel session-panel">
             <div className="panel-head"><div><p className="eyebrow">{t('sessions.title').toUpperCase()}</p><h2>{activeSession ? (activeSession.status === 'PAUSED' ? t('sessions.paused') : t('sessions.active')) : t('sessions.ready')}</h2></div><span className="pill">{activeSession ? statusText(activeSession.status, t) : t('sessions.inactive')}</span></div>
-              {activeSession ? <><p className="muted">{activeSession.subject_name || t('sessions.noSubject')} · {activeSession.schedule_title || t('sessions.selfStudy')}</p><strong className="session-clock">{elapsedLabel(activeSession.status === 'ACTIVE' ? sessionClock : (activeSession.study_duration_seconds || 0))}</strong>{cameraEnabled && presenceStatus !== 'idle' && <span className={`camera-presence-pill ${presenceStatus === 'absent' || pauseSource === 'auto_absence' ? 'absent' : 'monitoring'}`}>{t(presenceStatus === 'absent' || pauseSource === 'auto_absence' ? 'camera.presenceAbsent' : 'camera.presenceMonitoring')}</span>}{activeSession.status === 'PAUSED' && pauseSource === 'auto_absence' && <p className="camera-presence-notice" role="status">{t('camera.autoPausedAbsence')}</p>}{cameraEnabled ? <div><video ref={cameraVideo} className="camera-video" autoPlay muted playsInline /><p>{cameraViewerPresent ? t('camera.guardianViewing') : t('camera.waitingViewer')} · {t(`camera.${cameraState.toLowerCase()}`)}</p><div className="record-actions">{cameraState === 'PAUSED' ? <button className="secondary" type="button" onClick={() => void resumeCamera()}>{t('camera.resume')}</button> : <button className="secondary" type="button" onClick={() => void pauseCamera()}>{t('camera.pause')}</button>}{cameraState === 'DISCONNECTED' && <button className="secondary" type="button" onClick={() => void reconnectCamera()}>{t('camera.retry')}</button>}<button className="secondary" type="button" onClick={() => cleanupCamera(true)}>{t('camera.end')}</button></div></div> : <button className="secondary" type="button" onClick={() => setCameraConsentOpen(true)}>{t('camera.enableChoice')}</button>}{cameraError && <p className="error" role="alert">{t(cameraError)}</p>}<div className="record-actions">{activeSession.status === 'ACTIVE' ? <button className="secondary" type="button" disabled={submitting} onClick={() => void sessionAction('pause')}><Pause size={15} /> {t('sessions.pause')}</button> : <button className="secondary" type="button" disabled={submitting} onClick={() => void sessionAction('resume')}><Play size={15} /> {t('sessions.resume')}</button>}<button className="primary" type="button" disabled={submitting} onClick={() => void sessionAction('finish')}><Square size={14} /> {t('sessions.end')}</button></div></> : <><label>{t('sessions.studyContent')}<select value={sessionScheduleId} onChange={(event) => setSessionScheduleId(event.target.value)}><option value="">{t('sessions.selfStudy')}</option>{(data?.schedules || []).map((schedule: any) => <option value={schedule.id} key={schedule.id}>{schedule.title}</option>)}</select></label><label className="camera-choice"><input type="checkbox" checked={cameraChoice} onChange={(event) => setCameraChoice(event.target.checked)} />{t('camera.enableChoice')}</label><button className="primary" type="button" disabled={submitting} onClick={() => void startStudy()}><Play size={15} /> {t('sessions.startStudy')}</button></>}
+              {activeSession ? <><p className="muted">{activeSession.subject_name || t('sessions.noSubject')} · {activeSession.schedule_title || t('sessions.selfStudy')}</p><strong className="session-clock">{elapsedLabel(activeSession.status === 'ACTIVE' ? sessionClock : (activeSession.study_duration_seconds || 0))}</strong>{cameraEnabled && presenceStatus !== 'idle' && <span className={`camera-presence-pill ${presenceStatus === 'absent' || pauseSource === 'auto_absence' ? 'absent' : 'monitoring'}`}>{t(presenceStatus === 'absent' || pauseSource === 'auto_absence' ? 'camera.presenceAbsent' : 'camera.presenceMonitoring')}</span>}{activeSession.status === 'PAUSED' && pauseSource === 'auto_absence' && <p className="camera-presence-notice" role="status">{t('camera.autoPausedAbsence')}</p>}{cameraEnabled ? <div><video ref={cameraVideo} className="camera-video" autoPlay muted playsInline /><p>{cameraViewerPresent ? t('camera.guardianViewing') : t('camera.waitingViewer')} · {t(`camera.${cameraState.toLowerCase()}`)}</p><div className="record-actions">{cameraState === 'PAUSED' ? <button className="secondary" type="button" onClick={() => void resumeCamera()}>{t('camera.resume')}</button> : <button className="secondary" type="button" onClick={() => void pauseCamera()}>{t('camera.pause')}</button>}{cameraState === 'DISCONNECTED' && <button className="secondary" type="button" onClick={() => void reconnectCamera()}>{t('camera.retry')}</button>}<button className="secondary" type="button" onClick={() => cleanupCamera(true)}>{t('camera.end')}</button></div></div> : <button className="secondary" type="button" onClick={() => setCameraConsentOpen(true)}>{t('camera.enableChoice')}</button>}{cameraError && <p className="error" role="alert">{t(cameraError)}</p>}<div className="record-actions">{activeSession.status === 'ACTIVE' ? <button className="secondary" type="button" disabled={submitting} onClick={() => void sessionAction('pause')}><Pause size={15} /> {t('sessions.pause')}</button> : <button className="secondary" type="button" disabled={submitting} onClick={() => void sessionAction('resume')}><Play size={15} /> {t('sessions.resume')}</button>}<button className="primary" type="button" disabled={submitting} onClick={() => void sessionAction('finish')}><Square size={14} /> {t('sessions.end')}</button></div></> : <>{SHOW_SESSION_SCHEDULE_PICKER && <label>{t('sessions.studyContent')}<select value={sessionScheduleId} onChange={(event) => setSessionScheduleId(event.target.value)}><option value="">{t('sessions.selfStudy')}</option>{(data?.schedules || []).map((schedule: any) => <option value={schedule.id} key={schedule.id}>{schedule.title}</option>)}</select></label>}<label className="camera-choice"><input type="checkbox" checked={cameraChoice} onChange={(event) => setCameraChoice(event.target.checked)} />{t('camera.enableChoice')}</label><button className="primary" type="button" disabled={submitting} onClick={() => void startStudy()}><Play size={15} /> {t('sessions.startStudy')}</button></>}
             </section>
           )}
           {user.role === 'GUARDIAN' && page === 'dashboard' && (
@@ -1316,7 +1427,6 @@ export default function App() {
                 <>
                   <section className="stats">
                     <Stat icon={Clock3} label={t('dashboard.sessionsToday')} value={data?.metrics?.sessions_today != null ? t('dashboard.sessionCount', { count: formatNumber(data.metrics.sessions_today) }) : '—'} hint={t('dashboard.recordedSessions')} tone="violet" />
-                    <Stat icon={CheckCircle2} label={t('dashboard.tasksCompleted')} value={data?.metrics?.completed_tasks != null ? formatNumber(data.metrics.completed_tasks) : '—'} hint={t('dashboard.tasksAssigned', { count: formatNumber(data?.metrics?.tasks ?? 0) })} tone="green" />
                     <Stat icon={CalendarDays} label={t('dashboard.todaySchedule')} value={data?.metrics?.scheduled_today != null ? formatNumber(data.metrics.scheduled_today) : '—'} hint={t('dashboard.plannedBlocks')} tone="blue" />
                     <Stat icon={Flame} label={t('dashboard.streak')} value="—" hint={t('dashboard.noVerifiedHistory')} tone="amber" />
                   </section>
@@ -1324,10 +1434,10 @@ export default function App() {
                     <article className="panel timeline">
                       <div className="panel-head">
                         <div><p className="eyebrow">{t('dashboard.todayLearning').toUpperCase()}</p><h2>{t('dashboard.todayLearning')}</h2></div>
-                        <button className="text-btn" type="button" onClick={() => setPage('schedules')}>{t('dashboard.viewSchedule')} <ChevronRight size={15} /></button>
+                        <button className="text-btn" type="button" onClick={() => setPage('sessions')}>{t('dashboard.viewSchedule')} <ChevronRight size={15} /></button>
                       </div>
                       {(data?.schedules || []).slice(0, 4).map((item: any, index: number) => (
-                        <button className="event" type="button" key={item.id} onClick={() => setPage('schedules')}>
+                        <button className="event" type="button" key={item.id} onClick={() => setPage('sessions')}>
                           <span className="time">{item.start_at ? formatTime(item.start_at) : '—'}</span>
                           <span className={`event-dot c${index}`} />
                           <span className="event-copy"><b>{item.title}</b><small>{statusText(item.study_type, t) || t('schedules.learningSession')}{item.location ? ` · ${item.location}` : ''}</small></span>
@@ -1335,20 +1445,6 @@ export default function App() {
                         </button>
                       ))}
                       {!data?.schedules?.length && <Empty icon={CalendarDays} title={t('dashboard.noSchedules')} body={t('dashboard.noSchedulesBody')} />}
-                    </article>
-                    <article className="panel focus">
-                      <div className="panel-head">
-                        <div><p className="eyebrow">{t('dashboard.nextStep')}</p><h2>{t('dashboard.learningTasks')}</h2></div>
-                        <span className="pill">{t('common.total', { count: data?.metrics?.tasks ?? 0 })}</span>
-                      </div>
-                      {(data?.tasks || []).slice(0, 4).map((task: any) => (
-                        <button className="task" type="button" key={task.id} onClick={() => setPage('assignments')}>
-                          <span className={task.status === 'COMPLETED' ? 'check done' : 'check'}>{task.status === 'COMPLETED' && <CheckCircle2 size={16} />}</span>
-                          <span><b>{task.title}</b><small>{task.due_at ? t('dashboard.dueDate', { date: formatDate(task.due_at) }) : t('dashboard.noDueDate')} · {statusText(task.priority, t) || t('status.normal')}</small></span>
-                          <span className="task-state">{statusText(task.status, t)}</span>
-                        </button>
-                      ))}
-                      {!data?.tasks?.length && <Empty icon={ClipboardCheck} title={t('dashboard.noAssignments')} body={t('dashboard.noAssignmentsBody')} />}
                     </article>
                     <article className="panel insight">
                       <div className="insight-icon"><Brain /></div>
@@ -1374,10 +1470,10 @@ export default function App() {
             <section className={`panel records ${page === 'settings' ? 'settings-page' : ''}`}>
               <div className="panel-head">
                 <div><p className="eyebrow">{page === 'settings' ? t('settings.profile').toUpperCase() : t('subjects.section')}</p><h2>{t(nav.find((item) => item[2] === page)?.[0] || 'common.overview')}</h2></div>
-                {['assignments', 'schedules', 'subjects'].includes(page) && user.role === 'GUARDIAN' && (
+                {['assignments', 'sessions', 'schedules', 'subjects'].includes(page) && user.role === 'GUARDIAN' && (
                   <button className="primary" type="button" onClick={() => {
-                    setModal(page === 'schedules' ? 'schedule' : page === 'subjects' ? 'subject' : 'assignment');
-                    setForm(page === 'schedules' && scheduleStudentId ? { student_id: scheduleStudentId } : {});
+                    setModal(page === 'sessions' || page === 'schedules' ? 'schedule' : page === 'subjects' ? 'subject' : 'assignment');
+                    setForm((page === 'sessions' || page === 'schedules') && scheduleStudentId ? { student_id: scheduleStudentId } : {});
                     setModalError(null);
                     setModalValidation('');
                   }}>
@@ -1437,36 +1533,89 @@ export default function App() {
                   </section>
                 )}
                 </>
-              ) : page === 'schedules' ? (
-                <ScheduleWorkspace
-                  token={token}
-                  user={user}
-                  students={students}
-                  search={search}
-                  confirm={confirm}
-                  selectedStudentId={scheduleStudentId}
-                  onSelectStudent={setScheduleStudentId}
-                  refreshKey={scheduleRefreshKey}
-                  onEditSchedule={async (schedule: any) => {
-                    try {
-                      const detail = await api(`/schedules/${encodeURIComponent(schedule.id)}`, token);
-                      setForm({
-                        ...detail,
-                        start_at: toLocalDateTimeInput(detail.start_at),
-                        end_at: toLocalDateTimeInput(detail.end_at),
-                      });
-                    } catch {
-                      setForm({
-                        ...schedule,
-                        start_at: toLocalDateTimeInput(schedule.start_at),
-                        end_at: toLocalDateTimeInput(schedule.end_at),
-                      });
-                    }
-                    setModalError(null);
-                    setModalValidation('');
-                    setModal('schedule');
-                  }}
-                />
+              ) : page === 'sessions' || page === 'schedules' ? (
+                <>
+                  <ScheduleWorkspace
+                    token={token}
+                    user={user}
+                    students={students}
+                    search={search}
+                    confirm={confirm}
+                    selectedStudentId={scheduleStudentId}
+                    onSelectStudent={setScheduleStudentId}
+                    refreshKey={scheduleRefreshKey}
+                    onEditSchedule={async (schedule: any) => {
+                      try {
+                        const detail = await api(`/schedules/${encodeURIComponent(schedule.id)}`, token);
+                        setForm({
+                          ...detail,
+                          start_at: toLocalDateTimeInput(detail.start_at),
+                          end_at: toLocalDateTimeInput(detail.end_at),
+                        });
+                      } catch {
+                        setForm({
+                          ...schedule,
+                          start_at: toLocalDateTimeInput(schedule.start_at),
+                          end_at: toLocalDateTimeInput(schedule.end_at),
+                        });
+                      }
+                      setModalError(null);
+                      setModalValidation('');
+                      setModal('schedule');
+                    }}
+                  />
+                  <div className="panel-head" style={{ marginTop: '24px' }}>
+                    <div>
+                      <p className="eyebrow">{t('sessions.title').toUpperCase()}</p>
+                      <h3>{t('sessions.title')}</h3>
+                    </div>
+                    {sessionHistory.length > 0 && (
+                      <div className="record-actions" style={{ display: 'flex', alignItems: 'center', gap: '10px', flexWrap: 'wrap' }}>
+                        <label style={{ display: 'inline-flex', alignItems: 'center', gap: '6px', cursor: 'pointer', margin: 0 }}>
+                          <input
+                            type="checkbox"
+                            checked={sessionHistory.length > 0 && sessionHistory.every((s: any) => selectedSessionIds.includes(s.id))}
+                            onChange={(event) => {
+                              setSelectedSessionIds(event.target.checked ? sessionHistory.map((s: any) => s.id) : []);
+                            }}
+                          />
+                          <span>Chọn tất cả ({sessionHistory.length})</span>
+                        </label>
+                        <button
+                          type="button"
+                          className="secondary"
+                          style={{ color: '#dc2626', borderColor: '#fca5a5' }}
+                          disabled={!selectedSessionIds.length || bulkDeletingSessions}
+                          onClick={() => void bulkDeleteSelectedSessions()}
+                        >
+                          <Trash2 size={15} /> {bulkDeletingSessions ? 'Đang xóa...' : `Xóa nhanh (${selectedSessionIds.length})`}
+                        </button>
+                      </div>
+                    )}
+                  </div>
+                  {sessionHistory.length ? sessionHistory.map((session: any) => (
+                    <div className="record" key={session.id}>
+                      <input
+                        type="checkbox"
+                        aria-label={`Chọn phiên học ${session.schedule_title || t('sessions.selfStudy')}`}
+                        checked={selectedSessionIds.includes(session.id)}
+                        onChange={(event) => {
+                          setSelectedSessionIds((prev) => event.target.checked
+                            ? (prev.includes(session.id) ? prev : [...prev, session.id])
+                            : prev.filter((id) => id !== session.id));
+                        }}
+                      />
+                      <Clock3 />
+                      <div><b>{session.schedule_title || t('sessions.selfStudy')}</b><small>{session.started_at ? formatDateTime(session.started_at) : ''} · {elapsedLabel(session.valid_duration_seconds || session.total_duration_seconds || 0)}</small></div>
+                      <span className="pill">{statusText(session.status, t)}</span>
+                      <div className="record-actions">
+                        <button type="button" className="icon-btn danger" aria-label={t('common.delete')} disabled={bulkDeletingSessions} onClick={() => void deleteSessionItem(session.id)}>
+                          <Trash2 size={15} />
+                        </button>
+                      </div>
+                    </div>
+                  )) : <Empty icon={Clock3} title={t('sessions.noHistory')} body={t('sessions.noHistoryBody')} />}
+                </>
               ) : page === 'quizzes' ? (
                 <QuizPanel
                   token={token}
@@ -1523,8 +1672,6 @@ export default function App() {
                 </>
               ) : error ? (
                 <div className="empty"><p>{t('empty.loadFailed')}</p><button className="secondary" type="button" onClick={() => setPage('dashboard')}>{t('common.backDashboard')}</button></div>
-              ) : page === 'sessions' ? (
-                sessionHistory.length ? sessionHistory.map((session: any) => <div className="record" key={session.id}><Clock3 /><div><b>{session.schedule_title || t('sessions.selfStudy')}</b><small>{session.started_at ? formatDateTime(session.started_at) : ''} · {elapsedLabel(session.valid_duration_seconds || session.total_duration_seconds || 0)}</small></div><span className="pill">{statusText(session.status, t)}</span></div>) : <Empty icon={Clock3} title={t('sessions.noHistory')} body={t('sessions.noHistoryBody')} />
               ) : page === 'assignments' && !visibleRecords.length ? (
                 <Empty icon={ClipboardCheck} title={search ? t('common.noSearchResults') : t('dashboard.noAssignments')} body={search ? t('common.noSearchResultsBody') : user.role === 'GUARDIAN' ? t('tasks.emptyGuardian') : t('dashboard.noAssignmentsBody')} />
               ) : page === 'assignments' ? (
@@ -1669,6 +1816,8 @@ function GuardianCamera({ sessionId, token }: { sessionId: string; token: string
   const pending = useRef<RTCIceCandidateInit[]>([]);
   const iceServers = useRef<RTCIceServer[]>([]);
   const [stream, setStream] = useState<MediaStream | null>(null);
+  const [fallbackFrame, setFallbackFrame] = useState('');
+  const fallbackActiveRef = useRef(false);
   const [state, setState] = useState<CameraState>('CONSENT_PENDING');
   const [error, setError] = useState('');
   const [retry, setRetry] = useState(0);
@@ -1681,6 +1830,33 @@ function GuardianCamera({ sessionId, token }: { sessionId: string; token: string
     setState('CONSENT_PENDING');
     const socket = new WebSocket(websocketUrl(sessionId, token));
     socketRef.current = socket;
+    const subscribeCloudflare = async () => {
+      if (disposed || socketRef.current !== socket) return;
+      try {
+        await subscribeGuardianCloudflareCalls({
+          sessionId,
+          token,
+          peerRef,
+          apiFn: api,
+          isDisposed: () => disposed || socketRef.current !== socket,
+          onStream: (media) => {
+            fallbackActiveRef.current = false;
+            setFallbackFrame('');
+            streamRef.current = media;
+            setStream(media);
+            setError('');
+          },
+          onStateChange: (next) => {
+            if (next === 'DISCONNECTED' && fallbackActiveRef.current && socket.readyState === WebSocket.OPEN) return;
+            setState((current) => (current === 'PAUSED' && next === 'LIVE' ? current : next));
+          },
+        });
+      } catch {
+        if (!disposed && socketRef.current === socket && !fallbackActiveRef.current) {
+          setState('CONNECTING');
+        }
+      }
+    };
     socket.onmessage = async (event) => {
       if (disposed || socketRef.current !== socket) return;
       let message: any;
@@ -1692,18 +1868,32 @@ function GuardianCamera({ sessionId, token }: { sessionId: string; token: string
       if (message.type === 'joined') {
         iceServers.current = message.ice_servers || [];
         setState(message.state === 'DISABLED' ? 'CONSENT_PENDING' : message.state);
+        if (message.cf_calls_enabled && message.cf_publish?.cf_session_id) {
+          void subscribeCloudflare();
+        }
+      }
+      if (message.type === 'cf_tracks_ready' && message.cf_session_id) {
+        setError('');
+        void subscribeCloudflare();
       }
       if (message.type === 'peer_joined' && message.role === 'STUDENT') {
         setError('');
         setState((current) => (current === 'DISCONNECTED' || current === 'CONSENT_PENDING' ? 'CONNECTING' : current));
       }
       if (message.type === 'camera_state') {
+        if (message.state === 'DISCONNECTED' && fallbackActiveRef.current && socket.readyState === WebSocket.OPEN) {
+          return;
+        }
         setState(message.state);
         if (message.state === 'PAUSED') {
+          fallbackActiveRef.current = false;
+          setFallbackFrame('');
           setReceiverTracksEnabled(peerRef.current, streamRef.current, false);
         } else if (message.state === 'CONNECTING' || message.state === 'LIVE') {
           setReceiverTracksEnabled(peerRef.current, streamRef.current, true);
         } else if (message.state === 'ENDED') {
+          fallbackActiveRef.current = false;
+          setFallbackFrame('');
           closePeerConnection(peerRef.current);
           peerRef.current = null;
           stopStream(streamRef.current);
@@ -1711,7 +1901,15 @@ function GuardianCamera({ sessionId, token }: { sessionId: string; token: string
           setStream(null);
         }
       }
+      if (message.type === 'video_frame' && typeof message.frame === 'string' && message.frame.startsWith('data:image/jpeg;base64,')) {
+        fallbackActiveRef.current = true;
+        setFallbackFrame(message.frame);
+        setError('');
+        setState((current) => (current === 'PAUSED' || current === 'ENDED' ? current : 'LIVE'));
+      }
       if (message.type === 'peer_disconnected' && (!message.role || message.role === 'STUDENT')) {
+        fallbackActiveRef.current = false;
+        setFallbackFrame('');
         setState((current: CameraState) => current === 'ENDED' ? current : 'DISCONNECTED');
         stopStream(streamRef.current);
         streamRef.current = null;
@@ -1731,11 +1929,14 @@ function GuardianCamera({ sessionId, token }: { sessionId: string; token: string
             pendingIce: pending.current,
             isDisposed: () => disposed || socketRef.current !== socket,
             onStream: (media) => {
+              fallbackActiveRef.current = false;
+              setFallbackFrame('');
               streamRef.current = media;
               setStream(media);
               setError('');
             },
             onStateChange: (next) => {
+              if (next === 'DISCONNECTED' && fallbackActiveRef.current && socket.readyState === WebSocket.OPEN) return;
               setState((current) => (current === 'PAUSED' && next === 'LIVE' ? current : next));
             },
           });
@@ -1766,6 +1967,8 @@ function GuardianCamera({ sessionId, token }: { sessionId: string; token: string
     };
     return () => {
       disposed = true;
+      fallbackActiveRef.current = false;
+      setFallbackFrame('');
       closePeerConnection(peerRef.current);
       peerRef.current = null;
       socket.onclose = null;
@@ -1804,6 +2007,11 @@ function GuardianCamera({ sessionId, token }: { sessionId: string; token: string
       {stream ? (
         <>
           <video ref={setVideoEl} className="camera-video" autoPlay muted playsInline />
+          {state === 'PAUSED' && <p className="muted">{t('camera.pausedNotice')}</p>}
+        </>
+      ) : fallbackFrame ? (
+        <>
+          <img src={fallbackFrame} className="camera-video" alt={t('camera.liveTitle')} />
           {state === 'PAUSED' && <p className="muted">{t('camera.pausedNotice')}</p>}
         </>
       ) : (
@@ -3109,6 +3317,8 @@ function ScheduleWorkspace({
   const [importError, setImportError] = useState<unknown>(null);
   const [exportBusy, setExportBusy] = useState<'csv' | 'ics' | ''>('');
   const [exportError, setExportError] = useState<unknown>(null);
+  const [selectedScheduleIds, setSelectedScheduleIds] = useState<string[]>([]);
+  const [bulkDeleting, setBulkDeleting] = useState(false);
   const fileInputRef = useRef<HTMLInputElement | null>(null);
 
   async function exportSchedules(format: 'csv' | 'ics') {
@@ -3157,6 +3367,7 @@ function ScheduleWorkspace({
       if (user.role === 'GUARDIAN' && effectiveStudentId) params.set('student_id', effectiveStudentId);
       const response = await api(`/schedules/view?${params.toString()}`, token);
       setViewData(response);
+      setSelectedScheduleIds([]);
     } catch (e) {
       setViewData(null);
       setViewError(e);
@@ -3177,10 +3388,31 @@ function ScheduleWorkspace({
     if (!await confirm(t('schedules.archiveConfirm'), t('schedules.archiveTitle'))) return;
     try {
       await api(`/schedules/${encodeURIComponent(schedule.id)}`, token, { method: 'DELETE' });
+      setSelectedScheduleIds((prev) => prev.filter((id) => id !== schedule.id));
       notify('success', t('schedules.archivedSuccess'));
       await fetchScheduleView();
     } catch (e) {
       setViewError(e);
+    }
+  }
+
+  async function bulkArchiveSchedules() {
+    if (!selectedScheduleIds.length) return;
+    if (!await confirm(`Bạn có chắc chắn muốn xóa nhanh ${selectedScheduleIds.length} lịch học đã chọn không?`, 'Xóa nhiều lịch học')) return;
+    setBulkDeleting(true);
+    try {
+      const results = await Promise.allSettled(
+        selectedScheduleIds.map((id) => api(`/schedules/${encodeURIComponent(id)}`, token, { method: 'DELETE' })),
+      );
+      const deletedCount = results.filter((r) => r.status === 'fulfilled').length;
+      setSelectedScheduleIds([]);
+      if (deletedCount > 0) notify('success', `Đã xóa ${deletedCount} lịch học.`);
+      if (deletedCount < results.length) notify('warning', `${results.length - deletedCount} lịch học không thể xóa.`);
+      await fetchScheduleView();
+    } catch (e) {
+      setViewError(e);
+    } finally {
+      setBulkDeleting(false);
     }
   }
 
@@ -3397,8 +3629,43 @@ function ScheduleWorkspace({
         />
       ) : filteredRows.length ? (
         <div className="schedule-list">
+          {user.role === 'GUARDIAN' && (
+            <div className="record-actions" style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: '10px', flexWrap: 'wrap', marginBottom: '8px' }}>
+              <label style={{ display: 'inline-flex', alignItems: 'center', gap: '6px', cursor: 'pointer', margin: 0 }}>
+                <input
+                  type="checkbox"
+                  checked={filteredRows.length > 0 && filteredRows.every((r: any) => selectedScheduleIds.includes(r.id))}
+                  onChange={(event) => {
+                    setSelectedScheduleIds(event.target.checked ? filteredRows.map((r: any) => r.id) : []);
+                  }}
+                />
+                <span>Chọn tất cả ({filteredRows.length})</span>
+              </label>
+              <button
+                type="button"
+                className="secondary"
+                style={{ color: '#dc2626', borderColor: '#fca5a5' }}
+                disabled={!selectedScheduleIds.length || bulkDeleting}
+                onClick={() => void bulkArchiveSchedules()}
+              >
+                <Trash2 size={15} /> {bulkDeleting ? 'Đang xóa...' : `Xóa nhanh (${selectedScheduleIds.length})`}
+              </button>
+            </div>
+          )}
           {filteredRows.map((item: any) => (
             <article className="record schedule-record" key={item.id}>
+              {user.role === 'GUARDIAN' && (
+                <input
+                  type="checkbox"
+                  aria-label={`Chọn lịch học ${item.title}`}
+                  checked={selectedScheduleIds.includes(item.id)}
+                  onChange={(event) => {
+                    setSelectedScheduleIds((prev) => event.target.checked
+                      ? (prev.includes(item.id) ? prev : [...prev, item.id])
+                      : prev.filter((id) => id !== item.id));
+                  }}
+                />
+              )}
               <CalendarDays />
               <div className="schedule-record-copy">
                 <b>{item.title}</b>
