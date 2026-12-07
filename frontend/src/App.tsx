@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState } from 'react';
+import { useCallback, useEffect, useRef, useState } from 'react';
 import {
   LayoutDashboard, CalendarDays, BookOpen, ClipboardCheck, Brain,
   ChartNoAxesCombined, Monitor, Settings, Bell, Search, Plus, Clock3,
@@ -164,6 +164,13 @@ export default function App() {
   const cameraActiveRef = useRef(false);
   const cameraStateRef = useRef<CameraState>('DISABLED');
   const cameraViewerPresentRef = useRef(false);
+  const cameraUseCloudflareRef = useRef(false);
+  const setStudentVideoEl = useCallback((el: HTMLVideoElement | null) => {
+    cameraVideo.current = el;
+    if (el && cameraStream.current) {
+      attachMediaStream(el, cameraStream.current, { muted: true });
+    }
+  }, []);
   const [presenceStatus, setPresenceStatus] = useState<'idle' | 'monitoring' | 'absent'>('idle');
   const [pauseSource, setPauseSource] = useState<PauseSource>('none');
   const pauseSourceRef = useRef<PauseSource>('none');
@@ -824,6 +831,7 @@ export default function App() {
 
   function connectStudentCameraSocket(sessionId: string) {
     if (cameraSocket.current) {
+      cameraSocket.current.onopen = null;
       cameraSocket.current.onclose = null;
       cameraSocket.current.onerror = null;
       cameraSocket.current.onmessage = null;
@@ -832,6 +840,7 @@ export default function App() {
     closePeerConnection(cameraPeer.current);
     cameraPeer.current = null;
     pendingIce.current = [];
+    cameraUseCloudflareRef.current = false;
     const socket = new WebSocket(websocketUrl(sessionId, token));
     cameraSocket.current = socket;
     let useCloudflareCalls = false;
@@ -848,9 +857,17 @@ export default function App() {
           isPaused: () => cameraStateRef.current === 'PAUSED',
           onStateChange: updateCameraState,
         });
-      } catch {
         if (cameraSocket.current === socket && cameraActiveRef.current) {
           setCameraError('');
+        }
+      } catch (err) {
+        console.warn('[LiveCamera] Student Cloudflare publish failed', {
+          sessionId,
+          message: err instanceof Error ? err.message : String(err),
+        });
+        if (cameraSocket.current === socket && cameraActiveRef.current) {
+          setCameraError('camera.connectionFailed');
+          updateCameraState('DISCONNECTED');
         }
       }
     };
@@ -931,6 +948,7 @@ export default function App() {
       if (message.type === 'joined') {
         cameraIceServers.current = message.ice_servers || [];
         useCloudflareCalls = Boolean(message.cf_calls_enabled);
+        cameraUseCloudflareRef.current = useCloudflareCalls;
         const hasViewer = Boolean(
           message.viewer_present
           || message.guardian_present
@@ -945,6 +963,8 @@ export default function App() {
           sendSignal(socket, { type: 'pause', payload: {} });
         } else if (useCloudflareCalls) {
           await publishToCloudflare();
+        } else {
+          await negotiateOffer();
         }
       }
       if (message.type === 'answer' && cameraPeer.current && cameraPeer.current.signalingState !== 'closed') {
@@ -989,7 +1009,13 @@ export default function App() {
     try {
       if (!window.isSecureContext || !navigator.mediaDevices?.getUserMedia) throw new Error('secure-context');
       stopStream(cameraStream.current);
+      console.info('[LiveCamera] getUserMedia requesting', { sessionId: activeSession.id });
       const stream = await navigator.mediaDevices.getUserMedia({ video: true, audio: false });
+      console.info('[LiveCamera] getUserMedia granted', {
+        sessionId: activeSession.id,
+        trackCount: stream.getTracks().length,
+        kinds: stream.getTracks().map((track) => track.kind),
+      });
       cameraStream.current = stream;
       cameraActiveRef.current = true;
       setCameraEnabled(true);
@@ -998,6 +1024,10 @@ export default function App() {
       connectStudentCameraSocket(activeSession.id);
       notify('success', t('toast.cameraEnabled'));
     } catch (e) {
+      console.warn('[LiveCamera] getUserMedia failed', {
+        sessionId: activeSession.id,
+        errorName: (e as DOMException)?.name || (e instanceof Error ? e.message : 'unknown'),
+      });
       cameraActiveRef.current = false;
       setCameraError(cameraErrorKey(e));
       updateCameraState('DISCONNECTED');
@@ -1038,9 +1068,35 @@ export default function App() {
       return;
     }
     sendSignal(cameraSocket.current, { type: 'resume', payload: {} });
-    if (cameraPeer.current?.connectionState === 'connected') {
+    const peerLive = Boolean(
+      cameraPeer.current
+      && (cameraPeer.current.connectionState === 'connected'
+        || cameraPeer.current.iceConnectionState === 'connected'
+        || cameraPeer.current.iceConnectionState === 'completed'),
+    );
+    if (peerLive) {
       updateCameraState('LIVE');
       sendSignal(cameraSocket.current, { type: 'connection_state', payload: { state: 'connected' } });
+    } else if (cameraUseCloudflareRef.current && activeSession?.id && cameraStream.current) {
+      try {
+        await publishStudentCloudflareCalls({
+          sessionId: activeSession.id,
+          token,
+          stream: cameraStream.current,
+          peerRef: cameraPeer,
+          apiFn: api,
+          isActive: () => cameraActiveRef.current,
+          isPaused: () => cameraStateRef.current === 'PAUSED',
+          onStateChange: updateCameraState,
+        });
+      } catch (err) {
+        console.warn('[LiveCamera] Student Cloudflare resume publish failed', {
+          sessionId: activeSession.id,
+          message: err instanceof Error ? err.message : String(err),
+        });
+        setCameraError('camera.connectionFailed');
+        updateCameraState('DISCONNECTED');
+      }
     } else if (cameraViewerPresentRef.current && cameraSocket.current) {
       try {
         await negotiateStudentPeerOffer({
@@ -1065,12 +1121,14 @@ export default function App() {
     stopPresenceMonitoring(true);
     cameraActiveRef.current = false;
     cameraViewerPresentRef.current = false;
+    cameraUseCloudflareRef.current = false;
     sendSignal(cameraSocket.current, { type: 'end', payload: {} });
     cameraPeer.current?.getSenders?.().forEach((sender) => { if (sender.track) sender.track.stop(); });
     closePeerConnection(cameraPeer.current);
     cameraPeer.current = null;
     pendingIce.current = [];
     if (cameraSocket.current) {
+      cameraSocket.current.onopen = null;
       cameraSocket.current.onclose = null;
       cameraSocket.current.onerror = null;
       cameraSocket.current.onmessage = null;
@@ -1408,7 +1466,7 @@ export default function App() {
           {user.role === 'STUDENT' && page === 'dashboard' && (
             <section className="panel session-panel">
             <div className="panel-head"><div><p className="eyebrow">{t('sessions.title').toUpperCase()}</p><h2>{activeSession ? (activeSession.status === 'PAUSED' ? t('sessions.paused') : t('sessions.active')) : t('sessions.ready')}</h2></div><span className="pill">{activeSession ? statusText(activeSession.status, t) : t('sessions.inactive')}</span></div>
-              {activeSession ? <><p className="muted">{activeSession.subject_name || t('sessions.noSubject')} · {activeSession.schedule_title || t('sessions.selfStudy')}</p><strong className="session-clock">{elapsedLabel(activeSession.status === 'ACTIVE' ? sessionClock : (activeSession.study_duration_seconds || 0))}</strong>{cameraEnabled && presenceStatus !== 'idle' && <span className={`camera-presence-pill ${presenceStatus === 'absent' || pauseSource === 'auto_absence' ? 'absent' : 'monitoring'}`}>{t(presenceStatus === 'absent' || pauseSource === 'auto_absence' ? 'camera.presenceAbsent' : 'camera.presenceMonitoring')}</span>}{activeSession.status === 'PAUSED' && pauseSource === 'auto_absence' && <p className="camera-presence-notice" role="status">{t('camera.autoPausedAbsence')}</p>}{cameraEnabled ? <div><video ref={cameraVideo} className="camera-video" autoPlay muted playsInline /><p>{cameraViewerPresent ? t('camera.guardianViewing') : t('camera.waitingViewer')} · {t(`camera.${cameraState.toLowerCase()}`)}</p><div className="record-actions">{cameraState === 'PAUSED' ? <button className="secondary" type="button" onClick={() => void resumeCamera()}>{t('camera.resume')}</button> : <button className="secondary" type="button" onClick={() => void pauseCamera()}>{t('camera.pause')}</button>}{cameraState === 'DISCONNECTED' && <button className="secondary" type="button" onClick={() => void reconnectCamera()}>{t('camera.retry')}</button>}<button className="secondary" type="button" onClick={() => cleanupCamera(true)}>{t('camera.end')}</button></div></div> : <button className="secondary" type="button" onClick={() => setCameraConsentOpen(true)}>{t('camera.enableChoice')}</button>}{cameraError && <p className="error" role="alert">{t(cameraError)}</p>}<div className="record-actions">{activeSession.status === 'ACTIVE' ? <button className="secondary" type="button" disabled={submitting} onClick={() => void sessionAction('pause')}><Pause size={15} /> {t('sessions.pause')}</button> : <button className="secondary" type="button" disabled={submitting} onClick={() => void sessionAction('resume')}><Play size={15} /> {t('sessions.resume')}</button>}<button className="primary" type="button" disabled={submitting} onClick={() => void sessionAction('finish')}><Square size={14} /> {t('sessions.end')}</button></div></> : <>{SHOW_SESSION_SCHEDULE_PICKER && <label>{t('sessions.studyContent')}<select value={sessionScheduleId} onChange={(event) => setSessionScheduleId(event.target.value)}><option value="">{t('sessions.selfStudy')}</option>{(data?.schedules || []).map((schedule: any) => <option value={schedule.id} key={schedule.id}>{schedule.title}</option>)}</select></label>}<label className="camera-choice"><input type="checkbox" checked={cameraChoice} onChange={(event) => setCameraChoice(event.target.checked)} />{t('camera.enableChoice')}</label><button className="primary" type="button" disabled={submitting} onClick={() => void startStudy()}><Play size={15} /> {t('sessions.startStudy')}</button></>}
+              {activeSession ? <><p className="muted">{activeSession.subject_name || t('sessions.noSubject')} · {activeSession.schedule_title || t('sessions.selfStudy')}</p><strong className="session-clock">{elapsedLabel(activeSession.status === 'ACTIVE' ? sessionClock : (activeSession.study_duration_seconds || 0))}</strong>{cameraEnabled && presenceStatus !== 'idle' && <span className={`camera-presence-pill ${presenceStatus === 'absent' || pauseSource === 'auto_absence' ? 'absent' : 'monitoring'}`}>{t(presenceStatus === 'absent' || pauseSource === 'auto_absence' ? 'camera.presenceAbsent' : 'camera.presenceMonitoring')}</span>}{activeSession.status === 'PAUSED' && pauseSource === 'auto_absence' && <p className="camera-presence-notice" role="status">{t('camera.autoPausedAbsence')}</p>}{cameraEnabled ? <div><video ref={setStudentVideoEl} className="camera-video" autoPlay muted playsInline /><p>{cameraViewerPresent ? t('camera.guardianViewing') : t('camera.waitingViewer')} · {t(`camera.${cameraState.toLowerCase()}`)}</p><div className="record-actions">{cameraState === 'PAUSED' ? <button className="secondary" type="button" onClick={() => void resumeCamera()}>{t('camera.resume')}</button> : <button className="secondary" type="button" onClick={() => void pauseCamera()}>{t('camera.pause')}</button>}{cameraState === 'DISCONNECTED' && <button className="secondary" type="button" onClick={() => void reconnectCamera()}>{t('camera.retry')}</button>}<button className="secondary" type="button" onClick={() => cleanupCamera(true)}>{t('camera.end')}</button></div></div> : <button className="secondary" type="button" onClick={() => setCameraConsentOpen(true)}>{t('camera.enableChoice')}</button>}{cameraError && <p className="error" role="alert">{t(cameraError)}</p>}<div className="record-actions">{activeSession.status === 'ACTIVE' ? <button className="secondary" type="button" disabled={submitting} onClick={() => void sessionAction('pause')}><Pause size={15} /> {t('sessions.pause')}</button> : <button className="secondary" type="button" disabled={submitting} onClick={() => void sessionAction('resume')}><Play size={15} /> {t('sessions.resume')}</button>}<button className="primary" type="button" disabled={submitting} onClick={() => void sessionAction('finish')}><Square size={14} /> {t('sessions.end')}</button></div></> : <>{SHOW_SESSION_SCHEDULE_PICKER && <label>{t('sessions.studyContent')}<select value={sessionScheduleId} onChange={(event) => setSessionScheduleId(event.target.value)}><option value="">{t('sessions.selfStudy')}</option>{(data?.schedules || []).map((schedule: any) => <option value={schedule.id} key={schedule.id}>{schedule.title}</option>)}</select></label>}<label className="camera-choice"><input type="checkbox" checked={cameraChoice} onChange={(event) => setCameraChoice(event.target.checked)} />{t('camera.enableChoice')}</label><button className="primary" type="button" disabled={submitting} onClick={() => void startStudy()}><Play size={15} /> {t('sessions.startStudy')}</button></>}
             </section>
           )}
           {user.role === 'GUARDIAN' && page === 'dashboard' && (
@@ -1815,6 +1873,7 @@ function GuardianCamera({ sessionId, token }: { sessionId: string; token: string
   const streamRef = useRef<MediaStream | null>(null);
   const pending = useRef<RTCIceCandidateInit[]>([]);
   const iceServers = useRef<RTCIceServer[]>([]);
+  const activeCfSessionIdRef = useRef<string | null>(null);
   const [stream, setStream] = useState<MediaStream | null>(null);
   const [fallbackFrame, setFallbackFrame] = useState('');
   const fallbackActiveRef = useRef(false);
@@ -1826,12 +1885,22 @@ function GuardianCamera({ sessionId, token }: { sessionId: string; token: string
   useEffect(() => {
     let disposed = false;
     pending.current = [];
+    activeCfSessionIdRef.current = null;
     setError('');
     setState('CONSENT_PENDING');
     const socket = new WebSocket(websocketUrl(sessionId, token));
     socketRef.current = socket;
-    const subscribeCloudflare = async () => {
+    const subscribeCloudflare = async (targetCfSessionId?: string) => {
       if (disposed || socketRef.current !== socket) return;
+      if (
+        targetCfSessionId
+        && activeCfSessionIdRef.current === targetCfSessionId
+        && peerRef.current
+        && peerRef.current.signalingState !== 'closed'
+      ) {
+        return;
+      }
+      activeCfSessionIdRef.current = targetCfSessionId || null;
       try {
         await subscribeGuardianCloudflareCalls({
           sessionId,
@@ -1851,9 +1920,21 @@ function GuardianCamera({ sessionId, token }: { sessionId: string; token: string
             setState((current) => (current === 'PAUSED' && next === 'LIVE' ? current : next));
           },
         });
-      } catch {
+      } catch (err) {
+        activeCfSessionIdRef.current = null;
+        const status = (err as { status?: number })?.status;
+        console.warn('[LiveCamera] Guardian Cloudflare subscribe failed', {
+          sessionId,
+          status: status ?? null,
+          message: err instanceof Error ? err.message : String(err),
+        });
         if (!disposed && socketRef.current === socket && !fallbackActiveRef.current) {
-          setState('CONNECTING');
+          if (status === 404) {
+            setState('CONNECTING');
+          } else {
+            setError('camera.connectionFailed');
+            setState('DISCONNECTED');
+          }
         }
       }
     };
@@ -1869,12 +1950,12 @@ function GuardianCamera({ sessionId, token }: { sessionId: string; token: string
         iceServers.current = message.ice_servers || [];
         setState(message.state === 'DISABLED' ? 'CONSENT_PENDING' : message.state);
         if (message.cf_calls_enabled && message.cf_publish?.cf_session_id) {
-          void subscribeCloudflare();
+          void subscribeCloudflare(message.cf_publish.cf_session_id);
         }
       }
       if (message.type === 'cf_tracks_ready' && message.cf_session_id) {
         setError('');
-        void subscribeCloudflare();
+        void subscribeCloudflare(message.cf_session_id);
       }
       if (message.type === 'peer_joined' && message.role === 'STUDENT') {
         setError('');
@@ -1893,6 +1974,7 @@ function GuardianCamera({ sessionId, token }: { sessionId: string; token: string
           setReceiverTracksEnabled(peerRef.current, streamRef.current, true);
         } else if (message.state === 'ENDED') {
           fallbackActiveRef.current = false;
+          activeCfSessionIdRef.current = null;
           setFallbackFrame('');
           closePeerConnection(peerRef.current);
           peerRef.current = null;
@@ -1909,6 +1991,7 @@ function GuardianCamera({ sessionId, token }: { sessionId: string; token: string
       }
       if (message.type === 'peer_disconnected' && (!message.role || message.role === 'STUDENT')) {
         fallbackActiveRef.current = false;
+        activeCfSessionIdRef.current = null;
         setFallbackFrame('');
         setState((current: CameraState) => current === 'ENDED' ? current : 'DISCONNECTED');
         stopStream(streamRef.current);
@@ -1968,14 +2051,16 @@ function GuardianCamera({ sessionId, token }: { sessionId: string; token: string
     return () => {
       disposed = true;
       fallbackActiveRef.current = false;
+      activeCfSessionIdRef.current = null;
       setFallbackFrame('');
       closePeerConnection(peerRef.current);
       peerRef.current = null;
+      socket.onopen = null;
       socket.onclose = null;
       socket.onerror = null;
       socket.onmessage = null;
       socket.close();
-      socketRef.current = null;
+      if (socketRef.current === socket) socketRef.current = null;
       stopStream(streamRef.current);
       streamRef.current = null;
       setStream(null);

@@ -3135,3 +3135,313 @@ def test_timetable_parse_file_supports_start_time_end_time_and_vietnamese_weekda
     assert body['rows'][0]['start_at'] == '19:30'
     assert body['rows'][0]['end_at'] == '20:10'
     assert body['rows'][0]['title'] == 'Ôn Lịch sử và Địa lý'
+
+
+def test_cloudflare_calls_settings_accepts_app_secret_and_legacy_token():
+    with_secret = Settings(
+        _env_file=None,
+        app_env='test',
+        cloudflare_calls_app_id=' app-123 ',
+        cloudflare_calls_app_secret=' secret-from-app-secret ',
+    )
+    assert with_secret.cloudflare_calls_app_id.strip() == 'app-123'
+    assert with_secret.cloudflare_calls_secret == 'secret-from-app-secret'
+
+    with_legacy = Settings(
+        _env_file=None,
+        app_env='test',
+        cloudflare_calls_app_id='app-123',
+        cloudflare_calls_api_token='legacy-token-value',
+    )
+    assert with_legacy.cloudflare_calls_secret == 'legacy-token-value'
+
+
+def test_cloudflare_calls_sfu_publish_subscribe_renegotiate_and_late_join_sync(isolated_client, monkeypatch):
+    import httpx
+
+    client, ids, engine, tables = isolated_client
+    session_id = 'camera-session-cf-sfu'
+    with engine.begin() as conn:
+        conn.execute(insert(tables['study_sessions']).values(
+            id=session_id, student_id=ids['student'], schedule_id=ids['schedule'],
+            started_at=datetime.utcnow(), ended_at=None, status='ACTIVE', session_type='STUDY',
+            total_duration_seconds=0, valid_duration_seconds=0, break_duration_seconds=0,
+            created_at=datetime.utcnow(), updated_at=datetime.utcnow()))
+    api.CAMERA_ROOMS.clear()
+
+    monkeypatch.setattr(api.settings, 'cloudflare_calls_app_id', 'cf-app-test')
+    monkeypatch.setattr(api.settings, 'cloudflare_calls_app_secret', 'cf-secret-test-value')
+    monkeypatch.setattr(api.settings, 'cloudflare_calls_api_token', '')
+
+    recorded_calls = []
+
+    class FakeResponse:
+        def __init__(self, status_code, payload):
+            self.status_code = status_code
+            self._payload = payload
+            self.text = ''
+
+        def json(self):
+            return self._payload
+
+    class FakeAsyncClient:
+        def __init__(self, *args, **kwargs):
+            pass
+
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, exc_type, exc, tb):
+            return False
+
+        async def request(self, method, url, **kwargs):
+            recorded_calls.append({'method': method, 'url': url, 'json': kwargs.get('json'), 'headers': kwargs.get('headers')})
+            if url.endswith('/sessions/new'):
+                body = kwargs.get('json')
+                if body and body.get('sessionDescription'):
+                    return FakeResponse(201, {
+                        'sessionId': 'cf-student-sess-1',
+                        'sessionDescription': {'type': 'answer', 'sdp': 'v=0\r\na=cf-student-answer\r\n'},
+                    })
+                return FakeResponse(201, {'sessionId': 'cf-guardian-sess-1'})
+            if url.endswith('/sessions/cf-student-sess-1/tracks/new'):
+                return FakeResponse(200, {
+                    'sessionDescription': {'type': 'answer', 'sdp': 'v=0\r\na=cf-publish-answer\r\n'},
+                    'tracks': [{'location': 'local', 'mid': '0', 'trackName': 'video-track-1'}],
+                })
+            if url.endswith('/sessions/cf-guardian-sess-1/tracks/new'):
+                return FakeResponse(200, {
+                    'requiresImmediateRenegotiation': True,
+                    'sessionDescription': {'type': 'offer', 'sdp': 'v=0\r\na=cf-sfu-offer\r\n'},
+                    'tracks': [{'location': 'remote', 'sessionId': 'cf-student-sess-1', 'trackName': 'video-track-1', 'mid': '0'}],
+                })
+            if url.endswith('/sessions/cf-guardian-sess-1/renegotiate'):
+                return FakeResponse(200, {'sessionDescription': kwargs.get('json', {}).get('sessionDescription')})
+            raise AssertionError(f'Unexpected Cloudflare Calls URL: {method} {url}')
+
+    monkeypatch.setattr(httpx, 'AsyncClient', FakeAsyncClient)
+
+    student = bearer(ids['student'], 'STUDENT', engine, tables)
+    guardian = bearer(ids['guardian'], 'GUARDIAN', engine, tables)
+    other_guardian = bearer(ids['other_guardian'], 'GUARDIAN', engine, tables)
+    student_token = student['Authorization'].split(' ', 1)[1]
+    guardian_token = guardian['Authorization'].split(' ', 1)[1]
+
+    # RBAC: unrelated guardian is rejected
+    assert client.post(f'/api/v1/live-camera/{session_id}/cf/sessions/new', headers=other_guardian).status_code == 403
+
+    # Student creates SFU session with initial offer and publishes local track while connected on WS
+    with client.websocket_connect(f'/api/v1/live-camera/{session_id}?token={student_token}') as student_ws:
+        s_joined = student_ws.receive_json()
+        assert s_joined['type'] == 'joined'
+        assert s_joined['cf_calls_enabled'] is True
+
+        new_student_sess = client.post(
+            f'/api/v1/live-camera/{session_id}/cf/sessions/new',
+            headers=student,
+            json={'sessionDescription': {'type': 'offer', 'sdp': 'v=0\r\na=student-offer\r\n'}},
+        )
+        assert new_student_sess.status_code == 200
+        assert new_student_sess.json()['sessionId'] == 'cf-student-sess-1'
+
+        # Guardian cannot publish
+        assert client.post(
+            f'/api/v1/live-camera/{session_id}/cf/publish',
+            headers=guardian,
+            json={
+                'cf_session_id': 'cf-student-sess-1',
+                'sessionDescription': {'type': 'offer', 'sdp': 'v=0\r\n'},
+                'tracks': [{'location': 'local', 'mid': '0', 'trackName': 'video-track-1'}],
+            },
+        ).status_code == 403
+
+        publish_res = client.post(
+            f'/api/v1/live-camera/{session_id}/cf/publish',
+            headers=student,
+            json={
+                'cf_session_id': 'cf-student-sess-1',
+                'sessionDescription': {'type': 'offer', 'sdp': 'v=0\r\na=publish-offer\r\n'},
+                'tracks': [{'location': 'local', 'mid': '0', 'trackName': 'video-track-1'}],
+            },
+        )
+        assert publish_res.status_code == 200
+        assert publish_res.json()['sessionDescription']['type'] == 'answer'
+
+        # HTTP status endpoint exposes active SFU room state for late-join/refresh
+        status_res = client.get(f'/api/v1/live-camera/{session_id}/cf/status', headers=guardian)
+        assert status_res.status_code == 200
+        status_body = status_res.json()
+        assert status_body['cf_calls_enabled'] is True
+        assert status_body['state'] == 'LIVE'
+        assert status_body['cf_publish']['cf_session_id'] == 'cf-student-sess-1'
+        assert status_body['cf_publish']['track_name'] == 'video-track-1'
+
+        # Guardian joins late via WS -> immediately receives LIVE state + cf_publish
+        with client.websocket_connect(f'/api/v1/live-camera/{session_id}?token={guardian_token}') as guardian_ws1:
+            g1_joined = guardian_ws1.receive_json()
+            assert g1_joined['type'] == 'joined'
+            assert g1_joined['state'] == 'LIVE'
+            assert g1_joined['cf_calls_enabled'] is True
+            assert g1_joined['cf_publish']['cf_session_id'] == 'cf-student-sess-1'
+            assert g1_joined['cf_publish']['track_name'] == 'video-track-1'
+            assert student_ws.receive_json() == {'type': 'peer_joined', 'role': 'GUARDIAN'}
+
+            # Guardian creates SFU session (no SDP), subscribes (receives SFU Offer), and renegotiates (sends Answer)
+            new_guardian_sess = client.post(f'/api/v1/live-camera/{session_id}/cf/sessions/new', headers=guardian)
+            assert new_guardian_sess.status_code == 200
+            assert new_guardian_sess.json()['sessionId'] == 'cf-guardian-sess-1'
+
+            # Student cannot subscribe
+            assert client.post(
+                f'/api/v1/live-camera/{session_id}/cf/subscribe',
+                headers=student,
+                json={'cf_session_id': 'cf-guardian-sess-1'},
+            ).status_code == 403
+
+            sub_res = client.post(
+                f'/api/v1/live-camera/{session_id}/cf/subscribe',
+                headers=guardian,
+                json={'cf_session_id': 'cf-guardian-sess-1'},
+            )
+            assert sub_res.status_code == 200
+            sub_body = sub_res.json()
+            assert sub_body['requiresImmediateRenegotiation'] is True
+            assert sub_body['sessionDescription']['type'] == 'offer'
+
+            reneg_res = client.put(
+                f'/api/v1/live-camera/{session_id}/cf/renegotiate',
+                headers=guardian,
+                json={
+                    'cf_session_id': 'cf-guardian-sess-1',
+                    'sessionDescription': {'type': 'answer', 'sdp': 'v=0\r\na=guardian-answer\r\n'},
+                },
+            )
+            assert reneg_res.status_code == 200
+
+        # Guardian disconnects (refresh) -> SFU room MUST remain LIVE while Student is still publishing!
+        assert student_ws.receive_json() == {'type': 'peer_disconnected', 'role': 'GUARDIAN'}
+        assert api.CAMERA_ROOMS[session_id]['state'] == 'LIVE'
+        assert api.CAMERA_ROOMS[session_id]['cf_publish']['cf_session_id'] == 'cf-student-sess-1'
+
+        # Guardian reconnects after refresh -> immediately receives LIVE + cf_publish again
+        with client.websocket_connect(f'/api/v1/live-camera/{session_id}?token={guardian_token}') as guardian_ws2:
+            g2_joined = guardian_ws2.receive_json()
+            assert g2_joined['type'] == 'joined'
+            assert g2_joined['state'] == 'LIVE'
+            assert g2_joined['cf_publish']['cf_session_id'] == 'cf-student-sess-1'
+
+    # Verify exact outbound Cloudflare Calls payloads and Authorization header
+    assert recorded_calls[0]['url'] == 'https://rtc.live.cloudflare.com/v1/apps/cf-app-test/sessions/new'
+    assert recorded_calls[0]['headers']['Authorization'] == 'Bearer cf-secret-test-value'
+    assert recorded_calls[1]['url'] == 'https://rtc.live.cloudflare.com/v1/apps/cf-app-test/sessions/cf-student-sess-1/tracks/new'
+    assert recorded_calls[1]['json']['tracks'] == [{'location': 'local', 'mid': '0', 'trackName': 'video-track-1'}]
+    assert recorded_calls[2]['url'] == 'https://rtc.live.cloudflare.com/v1/apps/cf-app-test/sessions/new'
+    assert recorded_calls[2]['json'] is None
+    assert recorded_calls[3]['url'] == 'https://rtc.live.cloudflare.com/v1/apps/cf-app-test/sessions/cf-guardian-sess-1/tracks/new'
+    assert recorded_calls[3]['json'] == {'tracks': [{'location': 'remote', 'sessionId': 'cf-student-sess-1', 'trackName': 'video-track-1'}]}
+    assert recorded_calls[4]['method'] == 'PUT'
+    assert recorded_calls[4]['url'] == 'https://rtc.live.cloudflare.com/v1/apps/cf-app-test/sessions/cf-guardian-sess-1/renegotiate'
+    assert recorded_calls[4]['json']['sessionDescription']['type'] == 'answer'
+
+    # After Student disconnects, cf_publish is cleared and subscribe returns 404
+    sub_after = client.post(
+        f'/api/v1/live-camera/{session_id}/cf/subscribe',
+        headers=guardian,
+        json={'cf_session_id': 'cf-guardian-sess-1'},
+    )
+    assert sub_after.status_code == 404
+    assert sub_after.json()['error']['code'] == 'CLOUDFLARE_CALLS_TRACKS_UNAVAILABLE'
+
+
+def test_cloudflare_calls_error_propagation_400_401_404_500_and_unconfigured(isolated_client, monkeypatch):
+    import httpx
+
+    client, ids, engine, tables = isolated_client
+    session_id = 'camera-session-cf-errors'
+    with engine.begin() as conn:
+        conn.execute(insert(tables['study_sessions']).values(
+            id=session_id, student_id=ids['student'], schedule_id=ids['schedule'],
+            started_at=datetime.utcnow(), ended_at=None, status='ACTIVE', session_type='STUDY',
+            total_duration_seconds=0, valid_duration_seconds=0, break_duration_seconds=0,
+            created_at=datetime.utcnow(), updated_at=datetime.utcnow()))
+    api.CAMERA_ROOMS.clear()
+    student = bearer(ids['student'], 'STUDENT', engine, tables)
+
+    # Unconfigured Cloudflare Calls returns 503 CLOUDFLARE_CALLS_NOT_CONFIGURED (not DATABASE_UNAVAILABLE)
+    monkeypatch.setattr(api.settings, 'cloudflare_calls_app_id', '')
+    monkeypatch.setattr(api.settings, 'cloudflare_calls_app_secret', '')
+    monkeypatch.setattr(api.settings, 'cloudflare_calls_api_token', '')
+    unconf = client.post(f'/api/v1/live-camera/{session_id}/cf/sessions/new', headers=student)
+    assert unconf.status_code == 503
+    assert unconf.json()['error']['code'] == 'CLOUDFLARE_CALLS_NOT_CONFIGURED'
+
+    monkeypatch.setattr(api.settings, 'cloudflare_calls_app_id', 'cf-app-test')
+    monkeypatch.setattr(api.settings, 'cloudflare_calls_app_secret', 'super-secret-never-leak')
+
+    next_response = {'status': 400, 'payload': {}, 'text': ''}
+
+    class FakeErrorResponse:
+        def __init__(self, status_code, payload, text=''):
+            self.status_code = status_code
+            self._payload = payload
+            self.text = text
+
+        def json(self):
+            if self._payload is None:
+                raise ValueError('not json')
+            return self._payload
+
+    class FakeErrorClient:
+        def __init__(self, *args, **kwargs):
+            pass
+
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, exc_type, exc, tb):
+            return False
+
+        async def request(self, method, url, **kwargs):
+            return FakeErrorResponse(next_response['status'], next_response['payload'], next_response['text'])
+
+    monkeypatch.setattr(httpx, 'AsyncClient', FakeErrorClient)
+
+    # 400 Bad Request -> 400 CLOUDFLARE_CALLS_BAD_REQUEST with upstream details
+    next_response.update(status=400, payload={'errorCode': 'invalid_sdp', 'errorDescription': 'Malformed SDP offer'}, text='')
+    r400 = client.post(f'/api/v1/live-camera/{session_id}/cf/sessions/new', headers=student)
+    assert r400.status_code == 400
+    b400 = r400.json()
+    assert b400['error']['code'] == 'CLOUDFLARE_CALLS_BAD_REQUEST'
+    assert b400['error']['details']['upstream_status'] == 400
+    assert 'Malformed SDP offer' in b400['detail']
+
+    # 401 Unauthorized from Cloudflare -> 502 CLOUDFLARE_CALLS_AUTH_ERROR (never 401, never leaks secret)
+    next_response.update(status=401, payload={'errorCode': 'unauthorized', 'errorDescription': 'Invalid app token'}, text='')
+    r401 = client.post(f'/api/v1/live-camera/{session_id}/cf/sessions/new', headers=student)
+    assert r401.status_code == 502
+    b401 = r401.json()
+    assert b401['error']['code'] == 'CLOUDFLARE_CALLS_AUTH_ERROR'
+    assert b401['error']['details']['upstream_status'] == 401
+    assert 'Invalid app token' in b401['detail']
+    assert 'super-secret-never-leak' not in r401.text
+
+    # 404 Not Found from Cloudflare -> 404 CLOUDFLARE_CALLS_NOT_FOUND
+    next_response.update(status=404, payload={'errorCode': 'session_not_found', 'errorDescription': 'Session expired'}, text='')
+    r404 = client.put(
+        f'/api/v1/live-camera/{session_id}/cf/renegotiate',
+        headers=student,
+        json={'cf_session_id': 'expired-sess-1', 'sessionDescription': {'type': 'answer', 'sdp': 'v=0\r\n'}},
+    )
+    assert r404.status_code == 404
+    b404 = r404.json()
+    assert b404['error']['code'] == 'CLOUDFLARE_CALLS_NOT_FOUND'
+    assert b404['error']['details']['upstream_status'] == 404
+
+    # 500 Internal Server Error (non-JSON body) -> 502 CLOUDFLARE_CALLS_UPSTREAM_ERROR
+    next_response.update(status=500, payload=None, text='Upstream edge failure')
+    r500 = client.post(f'/api/v1/live-camera/{session_id}/cf/sessions/new', headers=student)
+    assert r500.status_code == 502
+    b500 = r500.json()
+    assert b500['error']['code'] == 'CLOUDFLARE_CALLS_UPSTREAM_ERROR'
+    assert b500['error']['details']['upstream_status'] == 500
+    assert 'Upstream edge failure' in b500['detail']

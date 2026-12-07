@@ -247,6 +247,19 @@ export function websocketUrl(sessionId: string, token: string, origin = typeof w
 
 export type CloudflareApiFn = (path: string, token: string, init?: RequestInit) => Promise<any>;
 
+export type StudentCloudflarePublishOptions = {
+  sessionId: string;
+  token: string;
+  stream: MediaStream;
+  peerRef: { current: RTCPeerConnection | null };
+  apiFn: CloudflareApiFn;
+  isActive: () => boolean;
+  isPaused: () => boolean;
+  onStateChange: (state: CameraState) => void;
+  PeerConnection?: typeof RTCPeerConnection;
+  SessionDescription?: typeof RTCSessionDescription;
+};
+
 export async function publishStudentCloudflareCalls({
   sessionId,
   token,
@@ -256,89 +269,128 @@ export async function publishStudentCloudflareCalls({
   isActive,
   isPaused,
   onStateChange,
-}: {
-  sessionId: string;
-  token: string;
-  stream: MediaStream;
-  peerRef: { current: RTCPeerConnection | null };
-  apiFn: CloudflareApiFn;
-  isActive: () => boolean;
-  isPaused: () => boolean;
-  onStateChange: (state: CameraState) => void;
-}): Promise<RTCPeerConnection> {
+  PeerConnection = RTCPeerConnection,
+  SessionDescription = RTCSessionDescription,
+}: StudentCloudflarePublishOptions): Promise<RTCPeerConnection> {
+  if (!isActive()) {
+    throw new Error('Student camera is no longer active');
+  }
   closePeerConnection(peerRef.current);
-  const pc = new RTCPeerConnection({
+  const pc = new PeerConnection({
     iceServers: [{ urls: 'stun:stun.cloudflare.com:3478' }],
     bundlePolicy: 'max-bundle',
   });
   peerRef.current = pc;
-  const transceivers = stream.getTracks().map((track) => pc.addTransceiver(track, { direction: 'sendonly' }));
 
-  const handlePeerState = (rawState: string | undefined) => {
-    if (!isActive() || peerRef.current !== pc || !rawState || rawState === 'closed') return;
+  const abortIfStale = () => {
+    if (!isActive() || peerRef.current !== pc) {
+      if (peerRef.current === pc) peerRef.current = null;
+      closePeerConnection(pc);
+      return true;
+    }
+    return false;
+  };
+
+  const handlePeerState = (source: 'connectionState' | 'iceConnectionState', rawState: string | undefined) => {
+    if (!rawState) return;
+    console.info(`[LiveCamera] ${source}`, { role: 'STUDENT', sessionId, state: rawState });
+    if (!isActive() || peerRef.current !== pc || rawState === 'closed') return;
     if (!isPaused()) onStateChange(mapConnectionState(rawState));
   };
-  pc.onconnectionstatechange = () => handlePeerState(pc.connectionState);
-  pc.oniceconnectionstatechange = () => handlePeerState(pc.iceConnectionState);
+  pc.onconnectionstatechange = () => handlePeerState('connectionState', pc.connectionState);
+  pc.oniceconnectionstatechange = () => handlePeerState('iceConnectionState', pc.iceConnectionState);
 
   if (!isPaused()) onStateChange('CONNECTING');
 
-  const offer1 = await pc.createOffer();
-  if (!isActive() || peerRef.current !== pc) return pc;
-  await pc.setLocalDescription(offer1);
   const newSession = await apiFn(`/live-camera/${encodeURIComponent(sessionId)}/cf/sessions/new`, token, {
     method: 'POST',
-    body: JSON.stringify({ sessionDescription: { type: 'offer', sdp: pc.localDescription?.sdp } }),
   });
-  if (!isActive() || peerRef.current !== pc) return pc;
-  await pc.setRemoteDescription(new RTCSessionDescription(newSession.sessionDescription));
-
-  if (pc.iceConnectionState !== 'connected' && pc.iceConnectionState !== 'completed') {
-    await new Promise<void>((resolve, reject) => {
-      const timeout = window.setTimeout(() => {
-        pc.removeEventListener('iceconnectionstatechange', onIce);
-        reject(new Error('Cloudflare Calls ICE connect timeout'));
-      }, 10000);
-      const onIce = () => {
-        if (pc.iceConnectionState === 'connected' || pc.iceConnectionState === 'completed') {
-          window.clearTimeout(timeout);
-          pc.removeEventListener('iceconnectionstatechange', onIce);
-          resolve();
-        } else if (pc.iceConnectionState === 'failed' || pc.iceConnectionState === 'closed') {
-          window.clearTimeout(timeout);
-          pc.removeEventListener('iceconnectionstatechange', onIce);
-          reject(new Error('Cloudflare Calls ICE connection failed'));
-        }
-      };
-      pc.addEventListener('iceconnectionstatechange', onIce);
-    });
+  if (abortIfStale()) return pc;
+  const cfSessionId = newSession?.sessionId;
+  if (!cfSessionId || typeof cfSessionId !== 'string') {
+    throw new Error('Cloudflare Calls sessions/new did not return a sessionId');
   }
-  if (!isActive() || peerRef.current !== pc) return pc;
+  console.info('[LiveCamera] sessions/new', { role: 'STUDENT', sessionId, cfSessionId });
+
+  const tracks = stream.getTracks();
+  if (!tracks.length) {
+    throw new Error('No local media tracks available to publish');
+  }
+  const transceivers = tracks.map((track) => pc.addTransceiver(track, { direction: 'sendonly' }));
+
+  const offer = await pc.createOffer();
+  if (abortIfStale()) return pc;
+  await pc.setLocalDescription(offer);
+  if (abortIfStale()) return pc;
 
   const trackObjects = transceivers
-    .filter((tr) => tr.mid && tr.sender.track)
-    .map((tr) => ({
-      location: 'local',
-      mid: tr.mid,
-      trackName: tr.sender.track!.id,
+    .filter((tr) => tr.mid !== null && tr.mid !== undefined && tr.sender?.track)
+    .map((tr, index) => ({
+      location: 'local' as const,
+      mid: String(tr.mid),
+      trackName: tr.sender.track!.id || `camera-track-${index}`,
     }));
+  if (!trackObjects.length) {
+    throw new Error('Cloudflare Calls publish failed: no transceiver mids were assigned');
+  }
+  const offerSdp = pc.localDescription?.sdp || offer.sdp;
+  if (!offerSdp) {
+    throw new Error('Cloudflare Calls publish failed: missing local offer SDP');
+  }
 
-  const offer2 = await pc.createOffer();
-  if (!isActive() || peerRef.current !== pc) return pc;
-  await pc.setLocalDescription(offer2);
+  console.info('[LiveCamera] tracks/new', {
+    role: 'STUDENT',
+    sessionId,
+    cfSessionId,
+    trackCount: trackObjects.length,
+    mids: trackObjects.map((item) => item.mid),
+  });
+
   const publishResult = await apiFn(`/live-camera/${encodeURIComponent(sessionId)}/cf/publish`, token, {
     method: 'POST',
     body: JSON.stringify({
-      cf_session_id: newSession.sessionId,
-      sessionDescription: { type: 'offer', sdp: pc.localDescription?.sdp },
+      cf_session_id: cfSessionId,
+      sessionDescription: { type: 'offer', sdp: offerSdp },
       tracks: trackObjects,
     }),
   });
-  if (!isActive() || peerRef.current !== pc) return pc;
-  await pc.setRemoteDescription(new RTCSessionDescription(publishResult.sessionDescription));
-  if (!isPaused()) onStateChange('LIVE');
+  if (abortIfStale()) return pc;
+
+  if (!publishResult?.sessionDescription?.sdp) {
+    throw new Error('Cloudflare Calls publish did not return an SDP answer');
+  }
+  await pc.setRemoteDescription(new SessionDescription(publishResult.sessionDescription));
+  if (abortIfStale()) return pc;
+
+  console.info('[LiveCamera] publish complete', {
+    role: 'STUDENT',
+    sessionId,
+    cfSessionId,
+    iceConnectionState: pc.iceConnectionState,
+    connectionState: pc.connectionState,
+  });
+
+  if (
+    !isPaused()
+    && (pc.connectionState === 'connected' || pc.iceConnectionState === 'connected' || pc.iceConnectionState === 'completed')
+  ) {
+    onStateChange('LIVE');
+  }
   return pc;
 }
+
+export type GuardianCloudflareSubscribeOptions = {
+  sessionId: string;
+  token: string;
+  peerRef: { current: RTCPeerConnection | null };
+  apiFn: CloudflareApiFn;
+  isDisposed: () => boolean;
+  onStream: (stream: MediaStream) => void;
+  onStateChange: (state: CameraState) => void;
+  PeerConnection?: typeof RTCPeerConnection;
+  SessionDescription?: typeof RTCSessionDescription;
+  MediaStreamCtor?: typeof MediaStream;
+};
 
 export async function subscribeGuardianCloudflareCalls({
   sessionId,
@@ -348,66 +400,124 @@ export async function subscribeGuardianCloudflareCalls({
   isDisposed,
   onStream,
   onStateChange,
-}: {
-  sessionId: string;
-  token: string;
-  peerRef: { current: RTCPeerConnection | null };
-  apiFn: CloudflareApiFn;
-  isDisposed: () => boolean;
-  onStream: (stream: MediaStream) => void;
-  onStateChange: (state: CameraState) => void;
-}): Promise<RTCPeerConnection> {
+  PeerConnection = RTCPeerConnection,
+  SessionDescription = RTCSessionDescription,
+  MediaStreamCtor = typeof MediaStream !== 'undefined' ? MediaStream : undefined,
+}: GuardianCloudflareSubscribeOptions): Promise<RTCPeerConnection> {
+  if (isDisposed()) {
+    throw new Error('Guardian camera subscriber is disposed');
+  }
   closePeerConnection(peerRef.current);
-  const pc = new RTCPeerConnection({
+  const pc = new PeerConnection({
     iceServers: [{ urls: 'stun:stun.cloudflare.com:3478' }],
     bundlePolicy: 'max-bundle',
   });
   peerRef.current = pc;
-  const remoteStream = new MediaStream();
+
+  const abortIfDisposed = () => {
+    if (isDisposed() || peerRef.current !== pc) {
+      if (peerRef.current === pc) peerRef.current = null;
+      closePeerConnection(pc);
+      return true;
+    }
+    return false;
+  };
+
+  const fallbackTracks: MediaStreamTrack[] = [];
   pc.ontrack = (event) => {
     if (isDisposed() || peerRef.current !== pc) return;
-    if (event.track) {
-      event.track.enabled = true;
-      if (!remoteStream.getTracks().some((t) => t.id === event.track.id)) {
-        remoteStream.addTrack(event.track);
-      }
+    const track = event.track;
+    if (track) {
+      track.enabled = true;
     }
-    setStreamVideoEnabled(remoteStream, true);
-    onStream(remoteStream);
+    console.info('[LiveCamera] ontrack', {
+      role: 'GUARDIAN',
+      sessionId,
+      kind: track?.kind,
+      readyState: track?.readyState,
+      streamCount: event.streams?.length ?? 0,
+    });
+    let incoming: MediaStream;
+    if (event.streams?.[0]) {
+      incoming = event.streams[0];
+    } else {
+      if (track && !fallbackTracks.some((t) => t.id === track.id)) {
+        fallbackTracks.push(track);
+      }
+      incoming = MediaStreamCtor
+        ? new MediaStreamCtor([...fallbackTracks])
+        : ({
+          getTracks: () => [...fallbackTracks],
+          getVideoTracks: () => fallbackTracks.filter((t) => !t.kind || t.kind === 'video'),
+        } as unknown as MediaStream);
+    }
+    setStreamVideoEnabled(incoming, true);
+    onStream(incoming);
     onStateChange('LIVE');
   };
-  const handlePeerState = (rawState: string | undefined) => {
-    if (isDisposed() || peerRef.current !== pc || !rawState || rawState === 'closed') return;
+
+  const handlePeerState = (source: 'connectionState' | 'iceConnectionState', rawState: string | undefined) => {
+    if (!rawState) return;
+    console.info(`[LiveCamera] ${source}`, { role: 'GUARDIAN', sessionId, state: rawState });
+    if (isDisposed() || peerRef.current !== pc || rawState === 'closed') return;
     onStateChange(mapConnectionState(rawState));
   };
-  pc.onconnectionstatechange = () => handlePeerState(pc.connectionState);
-  pc.oniceconnectionstatechange = () => handlePeerState(pc.iceConnectionState);
+  pc.onconnectionstatechange = () => handlePeerState('connectionState', pc.connectionState);
+  pc.oniceconnectionstatechange = () => handlePeerState('iceConnectionState', pc.iceConnectionState);
 
   onStateChange('CONNECTING');
   const subSession = await apiFn(`/live-camera/${encodeURIComponent(sessionId)}/cf/sessions/new`, token, {
     method: 'POST',
   });
-  if (isDisposed() || peerRef.current !== pc) return pc;
+  if (abortIfDisposed()) return pc;
+  const cfSessionId = subSession?.sessionId;
+  if (!cfSessionId || typeof cfSessionId !== 'string') {
+    throw new Error('Cloudflare Calls sessions/new did not return a sessionId');
+  }
+  console.info('[LiveCamera] sessions/new', { role: 'GUARDIAN', sessionId, cfSessionId });
 
   const subTracks = await apiFn(`/live-camera/${encodeURIComponent(sessionId)}/cf/subscribe`, token, {
     method: 'POST',
-    body: JSON.stringify({ cf_session_id: subSession.sessionId }),
+    body: JSON.stringify({ cf_session_id: cfSessionId }),
   });
-  if (isDisposed() || peerRef.current !== pc) return pc;
+  if (abortIfDisposed()) return pc;
 
-  if (subTracks.requiresImmediateRenegotiation && subTracks.sessionDescription?.type === 'offer') {
-    await pc.setRemoteDescription(new RTCSessionDescription(subTracks.sessionDescription));
-    if (isDisposed() || peerRef.current !== pc) return pc;
+  console.info('[LiveCamera] tracks/new', {
+    role: 'GUARDIAN',
+    sessionId,
+    cfSessionId,
+    requiresImmediateRenegotiation: Boolean(subTracks?.requiresImmediateRenegotiation),
+    sdpType: subTracks?.sessionDescription?.type ?? null,
+  });
+
+  if (subTracks?.sessionDescription?.type === 'offer') {
+    await pc.setRemoteDescription(new SessionDescription(subTracks.sessionDescription));
+    if (abortIfDisposed()) return pc;
     const answer = await pc.createAnswer();
-    if (isDisposed() || peerRef.current !== pc) return pc;
+    if (abortIfDisposed()) return pc;
     await pc.setLocalDescription(answer);
+    if (abortIfDisposed()) return pc;
+    const answerSdp = pc.localDescription?.sdp || answer.sdp;
+    if (!answerSdp) {
+      throw new Error('Cloudflare Calls renegotiate failed: missing local answer SDP');
+    }
+    console.info('[LiveCamera] renegotiate', {
+      role: 'GUARDIAN',
+      sessionId,
+      cfSessionId,
+      sdpType: 'answer',
+    });
     await apiFn(`/live-camera/${encodeURIComponent(sessionId)}/cf/renegotiate`, token, {
       method: 'PUT',
       body: JSON.stringify({
-        cf_session_id: subSession.sessionId,
-        sessionDescription: { type: 'answer', sdp: pc.localDescription?.sdp },
+        cf_session_id: cfSessionId,
+        sessionDescription: { type: 'answer', sdp: answerSdp },
       }),
     });
+    if (abortIfDisposed()) return pc;
+  } else if (subTracks?.requiresImmediateRenegotiation) {
+    throw new Error('Cloudflare Calls subscribe expected an SDP offer for renegotiation');
   }
+
   return pc;
 }

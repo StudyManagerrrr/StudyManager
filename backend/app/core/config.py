@@ -20,6 +20,7 @@ class Settings(BaseSettings):
     webrtc_turn_username: str = ''
     webrtc_turn_credential: str = ''
     cloudflare_calls_app_id: str = ''
+    cloudflare_calls_app_secret: str = ''
     cloudflare_calls_api_token: str = ''
     pdf_storage_dir: Path = ROOT / 'storage' / 'private-pdf'
     pdf_max_upload_bytes: int = Field(default=20 * 1024 * 1024, ge=1024, le=100 * 1024 * 1024)
@@ -44,6 +45,10 @@ class Settings(BaseSettings):
     model_config = SettingsConfigDict(
         env_file=ROOT / '.env', extra='ignore', case_sensitive=False
     )
+
+    @property
+    def cloudflare_calls_secret(self) -> str:
+        return (self.cloudflare_calls_app_secret or self.cloudflare_calls_api_token).strip()
 
     @model_validator(mode='after')
     def validate_jwt_secret(self):

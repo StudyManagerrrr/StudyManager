@@ -53,8 +53,15 @@ async def handle_http_exception(request:Request,exc:HTTPException):
  detail=exc.detail
  if isinstance(detail,dict) and detail.get('code') in ERROR_MESSAGES:
   code=detail['code'];safe_details=detail.get('details')
- else:
-  code=code_for_http(exc.status_code,detail);safe_details=None
+  return error_response(request,exc.status_code,code,safe_details,exc.headers)
+ if isinstance(detail,dict) and detail.get('code') and detail.get('message'):
+  request_id=getattr(request.state,'request_id',str(uuid.uuid4()))
+  code=str(detail['code']);message=str(detail['message']);safe_details=detail.get('details')
+  logging.info('api_error request_id=%s status=%s code=%s',request_id,exc.status_code,code)
+  body={'success':False,'error':{'code':code,'message':message,'details':safe_details,'request_id':request_id},'detail':message}
+  response_headers=dict(exc.headers or {});response_headers['X-Request-ID']=request_id
+  return JSONResponse(status_code=exc.status_code,content=body,headers=response_headers)
+ code=code_for_http(exc.status_code,detail);safe_details=None
  return error_response(request,exc.status_code,code,safe_details,exc.headers)
 
 @app.exception_handler(RequestValidationError)
@@ -1326,7 +1333,7 @@ async def finish_session(sid:str,b:SessionFinish,u=Depends(current_user)):
  with CAMERA_LOCK:
   room=CAMERA_ROOMS.get(sid)
   if room:
-   room['consent']=False;room['state']='ENDED'
+   room['consent']=False;room['state']='ENDED';room['cf_publish']=None
    has_peers=bool(room['peers'])
  if has_peers:
   await _camera_broadcast(sid,{'type':'camera_state','state':'ENDED'})
@@ -1487,7 +1494,7 @@ async def live_camera_signaling(websocket:WebSocket,session_id:str,token:str|Non
    expired=True
   else:
    if role=='STUDENT' and room['state']=='ENDED':
-    room['state']='DISABLED';room['consent']=False
+    room['state']='DISABLED';room['consent']=False;room['cf_publish']=None
    for existing_id,existing_peer in list(room['peers'].items()):
     if (role=='STUDENT' and existing_peer['role']=='STUDENT') or (role=='GUARDIAN' and existing_peer['role']=='GUARDIAN' and existing_peer['user_id']==user['id']):
      existing_peer['replaced']=True
@@ -1496,6 +1503,7 @@ async def live_camera_signaling(websocket:WebSocket,session_id:str,token:str|Non
    if role=='STUDENT' and replaced_peers:
     room['consent']=False
     room['state']='DISABLED'
+    room['cf_publish']=None
    other_roles=sorted({existing['role'] for existing in room['peers'].values()})
    peer_id=str(uuid.uuid4());peer={'id':peer_id,'user_id':user['id'],'role':role,'websocket':websocket,'replaced':False}
    room['peers'][peer_id]=peer
@@ -1590,15 +1598,36 @@ async def live_camera_signaling(websocket:WebSocket,session_id:str,token:str|Non
      room['consent']=False
      room['cf_publish']=None
      if room['state']!='ENDED':room['state']='DISCONNECTED'
-    elif role=='GUARDIAN' and not same_role_remaining and room['state']=='LIVE':
+    elif role=='GUARDIAN' and not same_role_remaining and room['state']=='LIVE' and not room.get('cf_publish'):
      room['state']='DISCONNECTED'
     should_notify_disconnect=not same_role_remaining and bool(room['peers'])
     if not room['peers']:CAMERA_ROOMS.pop(session_id,None)
   if should_notify_disconnect:
    await _camera_broadcast(session_id,{'type':'peer_disconnected','role':role})
 
+def _cf_calls_app_id():
+ return (settings.cloudflare_calls_app_id or '').strip()
+
+def _cf_calls_secret():
+ return settings.cloudflare_calls_secret
+
 def _cf_calls_enabled():
- return bool(settings.cloudflare_calls_app_id and settings.cloudflare_calls_api_token)
+ return bool(_cf_calls_app_id() and _cf_calls_secret())
+
+def _validate_cf_session_id(cf_session_id:str)->str:
+ cleaned=str(cf_session_id or '').strip()
+ if not cleaned or not re.fullmatch(r'[A-Za-z0-9_.-]{1,128}',cleaned):
+  raise HTTPException(422,{'code':'CLOUDFLARE_CALLS_INVALID_SESSION','message':'Invalid Cloudflare Calls session ID'})
+ return cleaned
+
+def _validate_cf_sdp(session_desc,allowed_types=('offer','answer')):
+ if not isinstance(session_desc,dict):
+  raise HTTPException(422,{'code':'CLOUDFLARE_CALLS_INVALID_SDP','message':'sessionDescription object is required'})
+ sdp_type=str(session_desc.get('type') or '').strip().lower()
+ sdp=session_desc.get('sdp')
+ if sdp_type not in allowed_types or not isinstance(sdp,str) or not sdp.strip() or len(sdp)>200000:
+  raise HTTPException(422,{'code':'CLOUDFLARE_CALLS_INVALID_SDP','message':'Invalid sessionDescription type or SDP'})
+ return {'type':sdp_type,'sdp':sdp}
 
 def _verify_camera_http_access(session_id:str,u:dict):
  try:session=_camera_session(session_id)
@@ -1614,10 +1643,13 @@ def _verify_camera_http_access(session_id:str,u:dict):
  raise HTTPException(403,'Role is not allowed')
 
 async def _cf_calls_request(method:str,path:str,body:dict|None=None):
- if not _cf_calls_enabled():raise HTTPException(503,'Cloudflare Calls is not configured')
+ if not _cf_calls_enabled():
+  logging.warning('cf_calls_unconfigured method=%s path=%s',method,path)
+  raise HTTPException(503,{'code':'CLOUDFLARE_CALLS_NOT_CONFIGURED','message':'Cloudflare Calls is not configured'})
  import httpx
- url=f'https://rtc.live.cloudflare.com/v1/apps/{settings.cloudflare_calls_app_id}{path}'
- headers={'Authorization':f'Bearer {settings.cloudflare_calls_api_token}'}
+ app_id=_cf_calls_app_id()
+ url=f'https://rtc.live.cloudflare.com/v1/apps/{app_id}{path}'
+ headers={'Authorization':f'Bearer {_cf_calls_secret()}'}
  kwargs={'headers':headers}
  if body is not None:
   headers['Content-Type']='application/json'
@@ -1626,14 +1658,37 @@ async def _cf_calls_request(method:str,path:str,body:dict|None=None):
   async with httpx.AsyncClient(timeout=httpx.Timeout(15.0,connect=5.0)) as client:
    resp=await client.request(method,url,**kwargs)
  except httpx.HTTPError as exc:
-  logging.error('Cloudflare Calls request failed: %s',type(exc).__name__)
-  raise HTTPException(502,'Cloudflare Calls service unavailable')
+  logging.error('cf_calls_network_error method=%s path=%s error_type=%s',method,path,type(exc).__name__)
+  raise HTTPException(502,{'code':'CLOUDFLARE_CALLS_UNAVAILABLE','message':'Cloudflare Calls service unavailable','details':{'error_type':type(exc).__name__}})
  try:data=resp.json()
  except Exception:data={}
+ if not isinstance(data,dict):data={}
  if resp.status_code>=400 or data.get('errorCode'):
-  logging.warning('Cloudflare Calls API error status=%s body=%s',resp.status_code,str(data)[:300])
-  raise HTTPException(502,data.get('errorDescription') or 'Cloudflare Calls rejected request')
+  cf_error_code=str(data.get('errorCode') or '').strip() or None
+  cf_error_desc=str(data.get('errorDescription') or '').strip()
+  if not cf_error_desc:
+   raw_text=(getattr(resp,'text','') or '').strip()
+   cf_error_desc=raw_text[:200] if raw_text else f'Cloudflare Calls returned HTTP {resp.status_code}'
+  logging.warning('cf_calls_upstream_error method=%s path=%s status=%s error_code=%s description=%s',method,path,resp.status_code,cf_error_code,cf_error_desc[:200])
+  details={'upstream_status':resp.status_code,'error_code':cf_error_code,'error_description':cf_error_desc}
+  if resp.status_code==400:
+   raise HTTPException(400,{'code':'CLOUDFLARE_CALLS_BAD_REQUEST','message':f'Cloudflare Calls rejected request (HTTP 400): {cf_error_desc}','details':details})
+  if resp.status_code==404:
+   raise HTTPException(404,{'code':'CLOUDFLARE_CALLS_NOT_FOUND','message':f'Cloudflare Calls session or track not found (HTTP 404): {cf_error_desc}','details':details})
+  if resp.status_code in {401,403}:
+   raise HTTPException(502,{'code':'CLOUDFLARE_CALLS_AUTH_ERROR','message':f'Cloudflare Calls authentication failed (HTTP {resp.status_code}): {cf_error_desc}','details':details})
+  raise HTTPException(502,{'code':'CLOUDFLARE_CALLS_UPSTREAM_ERROR','message':f'Cloudflare Calls error (HTTP {resp.status_code}): {cf_error_desc}','details':details})
  return data
+
+@app.get('/api/v1/live-camera/{session_id}/cf/status')
+async def cf_camera_status(session_id:str,u=Depends(current_user)):
+ _verify_camera_http_access(session_id,u)
+ with CAMERA_LOCK:
+  room=CAMERA_ROOMS.get(session_id)
+  state=room['state'] if room else 'DISABLED'
+  consent=bool(room['consent']) if room else False
+  cf_publish=dict(room['cf_publish']) if room and room.get('cf_publish') else None
+ return {'cf_calls_enabled':_cf_calls_enabled(),'state':state,'consent':consent,'cf_publish':cf_publish}
 
 @app.post('/api/v1/live-camera/{session_id}/cf/sessions/new')
 async def cf_camera_new_session(session_id:str,request:Request,u=Depends(current_user)):
@@ -1642,29 +1697,51 @@ async def cf_camera_new_session(session_id:str,request:Request,u=Depends(current
  payload=None
  if raw_body and raw_body.strip():
   try:parsed=json.loads(raw_body)
-  except Exception:parsed=None
-  if isinstance(parsed,dict) and parsed.get('sessionDescription'):
-   payload={'sessionDescription':parsed['sessionDescription']}
- return await _cf_calls_request('POST','/sessions/new',payload)
+  except Exception:raise HTTPException(422,{'code':'CLOUDFLARE_CALLS_INVALID_PAYLOAD','message':'Invalid JSON payload'})
+  if isinstance(parsed,dict) and parsed.get('sessionDescription') is not None:
+   payload={'sessionDescription':_validate_cf_sdp(parsed['sessionDescription'],allowed_types=('offer',))}
+ result=await _cf_calls_request('POST','/sessions/new',payload)
+ logging.info('cf_calls_session_new session_id=%s role=%s has_sdp=%s cf_session_id=%s',session_id,u['role'],bool(payload),result.get('sessionId'))
+ return result
 
 @app.post('/api/v1/live-camera/{session_id}/cf/publish')
 async def cf_camera_publish(session_id:str,body:dict,u=Depends(current_user)):
  _verify_camera_http_access(session_id,u)
  if u['role']!='STUDENT':raise HTTPException(403,'Only Student can publish live camera tracks')
- cf_session_id=str(body.get('cf_session_id') or '').strip()
- session_desc=body.get('sessionDescription')
- tracks=body.get('tracks')
- if not cf_session_id or not isinstance(session_desc,dict) or not isinstance(tracks,list) or not tracks:
-  raise HTTPException(422,'Invalid Cloudflare Calls publish payload')
- result=await _cf_calls_request('POST',f'/sessions/{cf_session_id}/tracks/new',{'sessionDescription':session_desc,'tracks':tracks})
- published_tracks=[{'trackName':str(item.get('trackName') or ''),'mid':item.get('mid')} for item in tracks if item.get('trackName')]
+ cf_session_id=_validate_cf_session_id(body.get('cf_session_id'))
+ session_desc=_validate_cf_sdp(body.get('sessionDescription'),allowed_types=('offer',))
+ raw_tracks=body.get('tracks')
+ if not isinstance(raw_tracks,list) or not raw_tracks:
+  raise HTTPException(422,{'code':'CLOUDFLARE_CALLS_INVALID_TRACKS','message':'At least one local track is required'})
+ normalized_tracks=[]
+ for item in raw_tracks:
+  if not isinstance(item,dict):continue
+  track_name=str(item.get('trackName') or '').strip()
+  mid=item.get('mid')
+  if not track_name or mid is None or not str(mid).strip():continue
+  normalized_tracks.append({'location':'local','mid':str(mid).strip(),'trackName':track_name})
+ if not normalized_tracks:
+  raise HTTPException(422,{'code':'CLOUDFLARE_CALLS_INVALID_TRACKS','message':'Each local track must include mid and trackName'})
+ result=await _cf_calls_request('POST',f'/sessions/{cf_session_id}/tracks/new',{'sessionDescription':session_desc,'tracks':normalized_tracks})
+ resp_tracks=result.get('tracks') if isinstance(result.get('tracks'),list) else []
+ failed_track_names=set()
+ for tr in resp_tracks:
+  if isinstance(tr,dict) and tr.get('errorCode'):
+   logging.warning('cf_calls_publish_track_error session_id=%s cf_session_id=%s track=%s error_code=%s description=%s',session_id,cf_session_id,tr.get('trackName'),tr.get('errorCode'),str(tr.get('errorDescription') or '')[:200])
+   if tr.get('trackName'):failed_track_names.add(str(tr.get('trackName')))
+ published_tracks=[{'trackName':item['trackName'],'mid':item['mid']} for item in normalized_tracks if item['trackName'] not in failed_track_names]
+ if not published_tracks:
+  first_err=next((tr for tr in resp_tracks if isinstance(tr,dict) and tr.get('errorCode')),{})
+  raise HTTPException(502,{'code':'CLOUDFLARE_CALLS_PUBLISH_FAILED','message':first_err.get('errorDescription') or 'Cloudflare Calls rejected all published tracks','details':{'error_code':first_err.get('errorCode'),'error_description':first_err.get('errorDescription')}})
+ primary_track_name=published_tracks[0]['trackName']
  with CAMERA_LOCK:
   room=CAMERA_ROOMS.setdefault(session_id,{'peers':{},'state':'LIVE','consent':True,'created_at':now().isoformat(),'expires_at':(now()+datetime.timedelta(hours=4)).isoformat()})
   room['consent']=True
   if room['state']!='PAUSED':room['state']='LIVE'
-  room['cf_publish']={'cf_session_id':cf_session_id,'tracks':published_tracks}
+  room['cf_publish']={'cf_session_id':cf_session_id,'track_name':primary_track_name,'tracks':published_tracks}
   next_state=room['state']
- await _camera_broadcast(session_id,{'type':'cf_tracks_ready','cf_session_id':cf_session_id,'tracks':published_tracks},target_role='GUARDIAN')
+ logging.info('cf_calls_publish_ready session_id=%s cf_session_id=%s track_count=%s state=%s',session_id,cf_session_id,len(published_tracks),next_state)
+ await _camera_broadcast(session_id,{'type':'cf_tracks_ready','cf_session_id':cf_session_id,'track_name':primary_track_name,'tracks':published_tracks},target_role='GUARDIAN')
  await _camera_broadcast(session_id,{'type':'camera_state','state':next_state},target_role='GUARDIAN')
  return result
 
@@ -1672,24 +1749,36 @@ async def cf_camera_publish(session_id:str,body:dict,u=Depends(current_user)):
 async def cf_camera_subscribe(session_id:str,body:dict,u=Depends(current_user)):
  _verify_camera_http_access(session_id,u)
  if u['role']!='GUARDIAN':raise HTTPException(403,'Only Guardian can subscribe to live camera tracks')
- cf_session_id=str(body.get('cf_session_id') or '').strip()
- if not cf_session_id:raise HTTPException(422,'cf_session_id is required')
+ cf_session_id=_validate_cf_session_id(body.get('cf_session_id'))
  with CAMERA_LOCK:
   room=CAMERA_ROOMS.get(session_id)
   pub=room.get('cf_publish') if room else None
  if not pub or not pub.get('cf_session_id') or not pub.get('tracks'):
-  raise HTTPException(404,'Student camera tracks are not published yet')
+  raise HTTPException(404,{'code':'CLOUDFLARE_CALLS_TRACKS_UNAVAILABLE','message':'Student camera tracks are not published yet'})
  remote_tracks=[{'location':'remote','sessionId':pub['cf_session_id'],'trackName':tr['trackName']} for tr in pub['tracks']]
- return await _cf_calls_request('POST',f'/sessions/{cf_session_id}/tracks/new',{'tracks':remote_tracks})
+ req_payload={'tracks':remote_tracks}
+ if body.get('sessionDescription') is not None:
+  req_payload['sessionDescription']=_validate_cf_sdp(body['sessionDescription'],allowed_types=('offer',))
+ result=await _cf_calls_request('POST',f'/sessions/{cf_session_id}/tracks/new',req_payload)
+ resp_tracks=result.get('tracks') if isinstance(result.get('tracks'),list) else []
+ failed=[tr for tr in resp_tracks if isinstance(tr,dict) and tr.get('errorCode')]
+ if failed:
+  for tr in failed:
+   logging.warning('cf_calls_subscribe_track_error session_id=%s cf_session_id=%s track=%s error_code=%s description=%s',session_id,cf_session_id,tr.get('trackName'),tr.get('errorCode'),str(tr.get('errorDescription') or '')[:200])
+  if len(failed)>=len(remote_tracks):
+   first_err=failed[0]
+   raise HTTPException(502,{'code':'CLOUDFLARE_CALLS_SUBSCRIBE_FAILED','message':first_err.get('errorDescription') or 'Cloudflare Calls rejected track subscription','details':{'error_code':first_err.get('errorCode'),'error_description':first_err.get('errorDescription')}})
+ logging.info('cf_calls_subscribe_ok session_id=%s guardian_cf_session_id=%s student_cf_session_id=%s track_count=%s requires_renegotiation=%s',session_id,cf_session_id,pub['cf_session_id'],len(remote_tracks),bool(result.get('requiresImmediateRenegotiation')))
+ return result
 
 @app.put('/api/v1/live-camera/{session_id}/cf/renegotiate')
 async def cf_camera_renegotiate(session_id:str,body:dict,u=Depends(current_user)):
  _verify_camera_http_access(session_id,u)
- cf_session_id=str(body.get('cf_session_id') or '').strip()
- session_desc=body.get('sessionDescription')
- if not cf_session_id or not isinstance(session_desc,dict):
-  raise HTTPException(422,'Invalid Cloudflare Calls renegotiate payload')
- return await _cf_calls_request('PUT',f'/sessions/{cf_session_id}/renegotiate',{'sessionDescription':session_desc})
+ cf_session_id=_validate_cf_session_id(body.get('cf_session_id'))
+ session_desc=_validate_cf_sdp(body.get('sessionDescription'),allowed_types=('offer','answer'))
+ result=await _cf_calls_request('PUT',f'/sessions/{cf_session_id}/renegotiate',{'sessionDescription':session_desc})
+ logging.info('cf_calls_renegotiate_ok session_id=%s role=%s cf_session_id=%s sdp_type=%s',session_id,u['role'],cf_session_id,session_desc['type'])
+ return result
 @app.get('/api/v1/dashboard/{role}')
 def dashboard(role:str,u=Depends(current_user)):
  requested_role=role.upper()
@@ -1952,7 +2041,11 @@ async def generate_quiz_draft(b:QuizDraftGenerateRequest,u=Depends(current_user)
  provider=AIProvider()
  try:
   raw=await provider.complete_json(system_prompt,user_prompt)
-  parsed=json.loads(raw)
+  cleaned_raw=raw.strip()
+  if cleaned_raw.startswith('```'):
+   cleaned_raw=re.sub(r'^```(?:json)?\s*','',cleaned_raw,flags=re.I)
+   cleaned_raw=re.sub(r'\s*```$','',cleaned_raw).strip()
+  parsed=json.loads(cleaned_raw)
   if not isinstance(parsed,dict) or not isinstance(parsed.get('questions'),list) or not parsed['questions']:
    raise ValueError('Draft response missing questions list')
   validated_questions=[]

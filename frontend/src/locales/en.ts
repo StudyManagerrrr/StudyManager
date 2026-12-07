@@ -168,6 +168,11 @@ const en: Record<string, string> = {
   'errors.DEVICE_NOT_FOUND': 'Device not found.', 'errors.DEVICE_UNAUTHORIZED': 'This device is not authorized.',
   'errors.DEVICE_REVOKED': 'This device access has been revoked.', 'errors.FILE_NOT_FOUND': 'File not found.',
   'errors.FILE_TOO_LARGE': 'The file exceeds the allowed size.', 'errors.FILE_TYPE_NOT_ALLOWED': 'This file type is not supported.',
+  'errors.CLOUDFLARE_CALLS_NOT_CONFIGURED': 'Cloudflare Calls live camera service is not configured.',
+  'errors.CLOUDFLARE_CALLS_BAD_REQUEST': 'Invalid live camera signaling request.',
+  'errors.CLOUDFLARE_CALLS_NOT_FOUND': 'Live camera stream session was not found.',
+  'errors.CLOUDFLARE_CALLS_AUTH_ERROR': 'Live camera service authentication failed.',
+  'errors.CLOUDFLARE_CALLS_UPSTREAM_ERROR': 'Live camera service is temporarily unavailable.',
   'errors.requestId': 'Request ID: {{id}}', 'validation.invalidEmail': 'Enter a valid email address.',
   'validation.passwordMin': 'Password must be at least 12 characters.', 'validation.username': 'Username must use 3 to 32 supported characters.',
 

@@ -1,5 +1,5 @@
 // @vitest-environment jsdom
-import { createElement } from 'react';
+import { createElement, StrictMode } from 'react';
 import { act, cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { I18nProvider } from './i18n';
@@ -10,9 +10,11 @@ import {
   cameraErrorKey,
   flushPendingIceCandidates,
   negotiateStudentPeerOffer,
+  publishStudentCloudflareCalls,
   queueOrAddIceCandidate,
   setReceiverTracksEnabled,
   stopStream,
+  subscribeGuardianCloudflareCalls,
   websocketUrl,
   type CameraState,
 } from './liveCamera';
@@ -63,6 +65,7 @@ class FakePeerConnection {
   remoteDescription: any = null;
   localDescription: any = null;
   addedTracks: any[] = [];
+  transceivers: Array<{ mid: string | null; direction: string; sender: { track: any } }> = [];
   addedCandidates: any[] = [];
   receivers: Array<{ track: { enabled: boolean; stop: () => void } }> = [];
   senders: Array<{ track: { stop: () => void } }> = [];
@@ -74,6 +77,12 @@ class FakePeerConnection {
   addTrack(track: any, stream: any) {
     this.addedTracks.push({ track, stream });
     this.senders.push({ track });
+  }
+  addTransceiver(track: any, init?: { direction?: string }) {
+    const tr = { mid: null as string | null, direction: init?.direction || 'sendrecv', sender: { track } };
+    this.transceivers.push(tr);
+    this.senders.push({ track });
+    return tr;
   }
   getReceivers() {
     return this.receivers;
@@ -89,6 +98,9 @@ class FakePeerConnection {
   }
   async setLocalDescription(desc: any) {
     this.localDescription = desc;
+    this.transceivers.forEach((tr, idx) => {
+      if (tr.mid === null) tr.mid = String(idx);
+    });
   }
   async setRemoteDescription(desc: any) {
     this.remoteDescription = desc;
@@ -333,6 +345,168 @@ describe('live camera helpers and WebRTC sync', () => {
 
     attachMediaStream(video, null);
     expect(video.srcObject).toBeNull();
+  });
+
+  it('publishes Student tracks to Cloudflare Calls SFU with matching transceiver mid and trackName without leaking tokens', async () => {
+    const infoSpy = vi.spyOn(console, 'info').mockImplementation(() => undefined);
+    const apiCalls: Array<{ path: string; method?: string; body?: any }> = [];
+    const apiFn = vi.fn(async (path: string, _token: string, init?: RequestInit) => {
+      const parsedBody = init?.body ? JSON.parse(String(init.body)) : undefined;
+      apiCalls.push({ path, method: init?.method, body: parsedBody });
+      if (path.endsWith('/cf/sessions/new')) {
+        return { sessionId: 'cf-student-session-1' };
+      }
+      if (path.endsWith('/cf/publish')) {
+        return { sessionDescription: { type: 'answer', sdp: 'v=0\r\no=cf-answer-1' }, tracks: parsedBody.tracks };
+      }
+      throw new Error(`Unexpected path: ${path}`);
+    });
+    const track = { id: 'track-video-1', kind: 'video', enabled: true, stop: vi.fn() };
+    const stream = { getTracks: () => [track], getVideoTracks: () => [track] } as unknown as MediaStream;
+    const peerRef: { current: RTCPeerConnection | null } = { current: null };
+    const states: CameraState[] = [];
+
+    const pc = await publishStudentCloudflareCalls({
+      sessionId: 'sess-sfu-1',
+      token: 'super-secret-jwt-token',
+      stream,
+      peerRef,
+      apiFn,
+      isActive: () => true,
+      isPaused: () => false,
+      onStateChange: (s) => states.push(s),
+      PeerConnection: FakePeerConnection as unknown as typeof RTCPeerConnection,
+      SessionDescription: class { constructor(public init: any) { Object.assign(this, init); } } as any,
+    });
+
+    const fake = pc as unknown as FakePeerConnection;
+    expect(fake.config?.bundlePolicy).toBe('max-bundle');
+    expect(fake.transceivers).toHaveLength(1);
+    expect(fake.transceivers[0].direction).toBe('sendonly');
+    expect(fake.transceivers[0].mid).toBe('0');
+    expect(apiCalls).toEqual([
+      { path: '/live-camera/sess-sfu-1/cf/sessions/new', method: 'POST', body: undefined },
+      {
+        path: '/live-camera/sess-sfu-1/cf/publish',
+        method: 'POST',
+        body: {
+          cf_session_id: 'cf-student-session-1',
+          sessionDescription: { type: 'offer', sdp: 'v=0\r\no=offer-1' },
+          tracks: [{ location: 'local', mid: '0', trackName: 'track-video-1' }],
+        },
+      },
+    ]);
+    expect(fake.remoteDescription).toEqual(expect.objectContaining({ type: 'answer', sdp: 'v=0\r\no=cf-answer-1' }));
+
+    // Transition to LIVE when ICE connects
+    fake.iceConnectionState = 'connected';
+    fake.oniceconnectionstatechange?.();
+    expect(states[states.length - 1]).toBe('LIVE');
+
+    // Never log JWT tokens
+    const allLogs = infoSpy.mock.calls.map((args) => JSON.stringify(args)).join('\n');
+    expect(allLogs).toContain('[LiveCamera] sessions/new');
+    expect(allLogs).toContain('[LiveCamera] tracks/new');
+    expect(allLogs).not.toContain('super-secret-jwt-token');
+  });
+
+  it('subscribes Guardian to Cloudflare Calls SFU via Offer->Answer renegotiate and handles ontrack fallback MediaStream', async () => {
+    const apiCalls: Array<{ path: string; method?: string; body?: any }> = [];
+    const apiFn = vi.fn(async (path: string, _token: string, init?: RequestInit) => {
+      const parsedBody = init?.body ? JSON.parse(String(init.body)) : undefined;
+      apiCalls.push({ path, method: init?.method, body: parsedBody });
+      if (path.endsWith('/cf/sessions/new')) {
+        return { sessionId: 'cf-guardian-session-1' };
+      }
+      if (path.endsWith('/cf/subscribe')) {
+        return {
+          requiresImmediateRenegotiation: true,
+          sessionDescription: { type: 'offer', sdp: 'v=0\r\no=cf-sfu-offer-1' },
+          tracks: [{ trackName: 'track-video-1', mid: '0' }],
+        };
+      }
+      if (path.endsWith('/cf/renegotiate')) {
+        return { sessionDescription: { type: 'answer', sdp: parsedBody.sessionDescription.sdp } };
+      }
+      throw new Error(`Unexpected path: ${path}`);
+    });
+
+    class FakeMediaStream {
+      tracks: any[];
+      constructor(tracks: any[] = []) { this.tracks = tracks; }
+      getTracks() { return this.tracks; }
+      getVideoTracks() { return this.tracks; }
+    }
+
+    const peerRef: { current: RTCPeerConnection | null } = { current: null };
+    let receivedStream: any = null;
+    const states: CameraState[] = [];
+
+    const pc = await subscribeGuardianCloudflareCalls({
+      sessionId: 'sess-sfu-1',
+      token: 'guardian-jwt-secret',
+      peerRef,
+      apiFn,
+      isDisposed: () => false,
+      onStream: (media) => { receivedStream = media; },
+      onStateChange: (s) => states.push(s),
+      PeerConnection: FakePeerConnection as unknown as typeof RTCPeerConnection,
+      SessionDescription: class { constructor(public init: any) { Object.assign(this, init); } } as any,
+      MediaStreamCtor: FakeMediaStream as unknown as typeof MediaStream,
+    });
+
+    const fake = pc as unknown as FakePeerConnection;
+    expect(fake.remoteDescription).toEqual(expect.objectContaining({ type: 'offer', sdp: 'v=0\r\no=cf-sfu-offer-1' }));
+    expect(fake.localDescription).toEqual(expect.objectContaining({ type: 'answer', sdp: 'v=0\r\no=answer-1' }));
+    expect(apiCalls).toEqual([
+      { path: '/live-camera/sess-sfu-1/cf/sessions/new', method: 'POST', body: undefined },
+      { path: '/live-camera/sess-sfu-1/cf/subscribe', method: 'POST', body: { cf_session_id: 'cf-guardian-session-1' } },
+      {
+        path: '/live-camera/sess-sfu-1/cf/renegotiate',
+        method: 'PUT',
+        body: {
+          cf_session_id: 'cf-guardian-session-1',
+          sessionDescription: { type: 'answer', sdp: 'v=0\r\no=answer-1' },
+        },
+      },
+    ]);
+
+    // Fallback stream when event.streams is empty
+    const remoteTrack = { id: 'remote-track-1', kind: 'video', enabled: false, readyState: 'live' };
+    fake.ontrack?.({ streams: [], track: remoteTrack });
+    expect(receivedStream).toBeInstanceOf(FakeMediaStream);
+    expect(receivedStream.getVideoTracks()).toEqual([remoteTrack]);
+    expect(remoteTrack.enabled).toBe(true);
+    expect(states[states.length - 1]).toBe('LIVE');
+  });
+
+  it('aborts and closes PeerConnection cleanly when disposed mid-handshake (StrictMode safety)', async () => {
+    let disposed = false;
+    const peerRef: { current: RTCPeerConnection | null } = { current: null };
+    const apiFn = vi.fn(async (path: string) => {
+      if (path.endsWith('/cf/sessions/new')) {
+        // Simulate StrictMode unmount occurring while sessions/new is in flight
+        disposed = true;
+        return { sessionId: 'cf-aborted-1' };
+      }
+      throw new Error('Should not call subscribe after disposal');
+    });
+
+    const pc = await subscribeGuardianCloudflareCalls({
+      sessionId: 'sess-strict-1',
+      token: 'tok',
+      peerRef,
+      apiFn,
+      isDisposed: () => disposed,
+      onStream: vi.fn(),
+      onStateChange: vi.fn(),
+      PeerConnection: FakePeerConnection as unknown as typeof RTCPeerConnection,
+      SessionDescription: class { constructor(public init: any) { Object.assign(this, init); } } as any,
+    });
+
+    expect((pc as unknown as FakePeerConnection).closed).toBe(true);
+    expect(peerRef.current).toBeNull();
+    expect(apiFn).toHaveBeenCalledTimes(1);
   });
 
   describe('App Study Session PAUSED & Live Camera UI integration', () => {
@@ -630,6 +804,99 @@ describe('live camera helpers and WebRTC sync', () => {
       expect(ws.closed).toBe(true);
 
       dateNowSpy.mockRestore();
+    });
+
+    it('runs Guardian Cloudflare Calls SFU subscribe + renegotiate safely under React.StrictMode without duplicate subscribe', async () => {
+      const cfCalls: Array<{ path: string; method?: string }> = [];
+      const activeSession = {
+        id: 'session-sfu-ui-1',
+        student_id: 'student-1',
+        schedule_title: 'Vật lý 12',
+        status: 'ACTIVE',
+        started_at: '2026-12-07T10:00:00Z',
+        ended_at: null,
+        study_duration_seconds: 45,
+      };
+      apiMocks.api.mockImplementation(async (path: string, _token?: string, opts?: any) => {
+        if (path === '/auth/me') return { id: 'guardian-1', username: 'guardian', full_name: 'Guardian One', role: 'GUARDIAN' };
+        if (path === '/study-sessions/active') return activeSession;
+        if (path === '/study-sessions/active/student-1') return activeSession;
+        if (path.startsWith('/study-sessions/history')) return [];
+        if (path === '/relationships') return [{ id: 'student-1', full_name: 'Student One', username: 'student' }];
+        if (path === '/dashboard/guardian') return { metrics: {}, schedules: [], tasks: [] };
+        if (path === '/monitoring/status') return { devices: [], state: 'offline_or_unknown' };
+        if (path.includes('/cf/sessions/new')) {
+          cfCalls.push({ path, method: opts?.method });
+          return { sessionId: 'cf-guard-ui-1' };
+        }
+        if (path.includes('/cf/subscribe')) {
+          cfCalls.push({ path, method: opts?.method });
+          return {
+            requiresImmediateRenegotiation: true,
+            sessionDescription: { type: 'offer', sdp: 'v=0\r\no=cf-ui-offer' },
+            tracks: [{ trackName: 'student-video-track', mid: '0' }],
+          };
+        }
+        if (path.includes('/cf/renegotiate')) {
+          cfCalls.push({ path, method: opts?.method });
+          return { sessionDescription: { type: 'answer', sdp: 'v=0\r\no=answer' } };
+        }
+        return [];
+      });
+
+      const playSpy = vi.spyOn(HTMLMediaElement.prototype, 'play').mockImplementation(() => Promise.resolve());
+
+      render(
+        createElement(
+          StrictMode,
+          null,
+          createElement(I18nProvider, null, createElement(NotificationProvider, null, createElement(App))),
+        ),
+      );
+
+      await waitFor(() => expect(FakeWebSocket.instances.length).toBeGreaterThanOrEqual(2));
+      // StrictMode closed the first WS and kept the latest WS open
+      const activeWs = FakeWebSocket.instances[FakeWebSocket.instances.length - 1];
+      expect(activeWs.closed).toBe(false);
+
+      await act(async () => {
+        await activeWs.emit({
+          type: 'joined',
+          role: 'GUARDIAN',
+          state: 'LIVE',
+          ice_servers: [],
+          cf_calls_enabled: true,
+          cf_publish: { cf_session_id: 'cf-student-pub-1', track_name: 'student-video-track', tracks: [{ trackName: 'student-video-track', mid: '0' }] },
+        });
+      });
+
+      await waitFor(() => expect(cfCalls.map((c) => `${c.method} ${c.path}`)).toEqual([
+        'POST /live-camera/session-sfu-ui-1/cf/sessions/new',
+        'POST /live-camera/session-sfu-ui-1/cf/subscribe',
+        'PUT /live-camera/session-sfu-ui-1/cf/renegotiate',
+      ]));
+
+      // Duplicate cf_tracks_ready for the same cf_session_id should NOT tear down & re-subscribe
+      await act(async () => {
+        await activeWs.emit({
+          type: 'cf_tracks_ready',
+          cf_session_id: 'cf-student-pub-1',
+          track_name: 'student-video-track',
+          tracks: [{ trackName: 'student-video-track', mid: '0' }],
+        });
+      });
+      expect(cfCalls).toHaveLength(3);
+
+      // Simulate ontrack delivering remote video stream -> attaches to <video> and calls play()
+      const activePc = FakePeerConnection.instances[FakePeerConnection.instances.length - 1];
+      const remoteTrack = { id: 'remote-vid-1', kind: 'video', enabled: false, readyState: 'live', stop: vi.fn() };
+      const remoteStream = { getTracks: () => [remoteTrack], getVideoTracks: () => [remoteTrack] };
+      await act(async () => {
+        activePc.ontrack?.({ streams: [remoteStream], track: remoteTrack });
+      });
+
+      await waitFor(() => expect(playSpy).toHaveBeenCalled());
+      expect(remoteTrack.enabled).toBe(true);
     });
   });
 });

@@ -20,6 +20,7 @@ class AIProviderError(AIUnavailable):
 
 
 TRANSIENT_HTTP_STATUSES = {502, 503, 504}
+VERTEX_EXPRESS_BASE = 'https://aiplatform.googleapis.com/v1/publishers/google/models'
 
 
 class AIProvider:
@@ -35,12 +36,30 @@ class AIProvider:
         if not self.key or not self.base or not self.model:
             raise AIUnavailable('Configure AI_API_KEY, AI_BASE_URL, and AI_MODEL to enable AI features.')
 
+    def _is_vertex_express(self):
+        key = (self.key or '').strip()
+        base = (self.base or '').lower()
+        return key.startswith('AQ.') or 'aiplatform.googleapis.com' in base
+
     def _extract_content(self, response):
         response.raise_for_status()
         content = response.json()['choices'][0]['message']['content']
         if not isinstance(content, str) or not content.strip():
             raise AIProviderError('AI provider returned an empty response')
         return content.strip()
+
+    def _extract_vertex_content(self, response):
+        response.raise_for_status()
+        data = response.json()
+        candidates = data.get('candidates') or []
+        if not candidates:
+            raise AIProviderError('AI provider returned an empty response')
+        parts = (candidates[0].get('content') or {}).get('parts') or []
+        texts = [p.get('text', '') for p in parts if isinstance(p, dict) and isinstance(p.get('text'), str)]
+        content = ''.join(texts).strip()
+        if not content:
+            raise AIProviderError('AI provider returned an empty response')
+        return content
 
     def _raise_http_error(self, exc):
         if isinstance(exc, httpx.TimeoutException):
@@ -54,19 +73,23 @@ class AIProvider:
             raise AIUnavailable('AI provider is currently unavailable') from exc
         raise AIProviderError('AI provider returned an invalid response') from exc
 
-    async def _post_chat(self, payload):
+    async def _post_with_retry(self, url, *, headers=None, params=None, payload=None, extractor=None):
         self._configured()
-        url = self.base.rstrip('/') + '/chat/completions'
-        headers = {'Authorization': 'Bearer ' + self.key}
+        extract = extractor or self._extract_content
         last_exc = None
         for attempt in range(max(0, int(self.max_retries)) + 1):
             try:
                 async with httpx.AsyncClient(timeout=httpx.Timeout(self.timeout, connect=5)) as c:
-                    r = await c.post(url, headers=headers, json=payload)
+                    kwargs = {'json': payload}
+                    if headers is not None:
+                        kwargs['headers'] = headers
+                    if params is not None:
+                        kwargs['params'] = params
+                    r = await c.post(url, **kwargs)
                 if r.status_code in TRANSIENT_HTTP_STATUSES and attempt < self.max_retries:
                     await asyncio.sleep(self.retry_backoff * (attempt + 1))
                     continue
-                return self._extract_content(r)
+                return extract(r)
             except AIUnavailable:
                 raise
             except httpx.TimeoutException as exc:
@@ -80,6 +103,31 @@ class AIProvider:
         if last_exc is not None:
             self._raise_http_error(last_exc)
 
+    def _vertex_url(self):
+        model_name = self.model.strip()
+        if model_name.startswith('models/'):
+            model_name = model_name[len('models/'):]
+        base = self.base.rstrip('/')
+        if 'aiplatform.googleapis.com' in base.lower():
+            return f'{base}/{model_name}:generateContent'
+        return f'{VERTEX_EXPRESS_BASE}/{model_name}:generateContent'
+
+    def _vertex_payload(self, messages, system=None, max_tokens=1200, json_mode=False):
+        contents = [
+            {
+                'role': 'model' if item['role'] == 'assistant' else 'user',
+                'parts': [{'text': item['content']}],
+            }
+            for item in messages
+        ]
+        gen_cfg = {'maxOutputTokens': max_tokens}
+        if json_mode:
+            gen_cfg['responseMimeType'] = 'application/json'
+        payload = {'contents': contents, 'generationConfig': gen_cfg}
+        if system:
+            payload['systemInstruction'] = {'parts': [{'text': system}]}
+        return payload
+
     async def complete(self, messages, system=None, max_tokens=1200):
         self._configured()
         if not isinstance(messages, list) or not messages:
@@ -91,23 +139,50 @@ class AIProvider:
             for item in messages
         ):
             raise ValueError('Chat messages must contain a valid role and text content')
+        if self._is_vertex_express():
+            return await self._post_with_retry(
+                self._vertex_url(),
+                params={'key': self.key.strip()},
+                payload=self._vertex_payload(messages, system=system, max_tokens=max_tokens, json_mode=False),
+                extractor=self._extract_vertex_content,
+            )
         payload_messages = []
         if system:
             payload_messages.append({'role': 'system', 'content': system})
         payload_messages.extend(messages)
-        return await self._post_chat({
-            'model': self.model,
-            'messages': payload_messages,
-            'max_tokens': max_tokens,
-        })
+        return await self._post_with_retry(
+            self.base.rstrip('/') + '/chat/completions',
+            headers={'Authorization': 'Bearer ' + self.key},
+            payload={
+                'model': self.model,
+                'messages': payload_messages,
+                'max_tokens': max_tokens,
+            },
+        )
 
     async def complete_json(self, system, prompt):
         self._configured()
-        return await self._post_chat({
-            'model': self.model,
-            'messages': [
-                {'role': 'system', 'content': system},
-                {'role': 'user', 'content': prompt},
-            ],
-            'response_format': {'type': 'json_object'},
-        })
+        if self._is_vertex_express():
+            return await self._post_with_retry(
+                self._vertex_url(),
+                params={'key': self.key.strip()},
+                payload=self._vertex_payload(
+                    [{'role': 'user', 'content': prompt}],
+                    system=system,
+                    max_tokens=2048,
+                    json_mode=True,
+                ),
+                extractor=self._extract_vertex_content,
+            )
+        return await self._post_with_retry(
+            self.base.rstrip('/') + '/chat/completions',
+            headers={'Authorization': 'Bearer ' + self.key},
+            payload={
+                'model': self.model,
+                'messages': [
+                    {'role': 'system', 'content': system},
+                    {'role': 'user', 'content': prompt},
+                ],
+                'response_format': {'type': 'json_object'},
+            },
+        )
