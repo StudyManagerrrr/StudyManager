@@ -520,6 +520,11 @@ const en: Record<string, string> = {
   'ai.floatingLabel': 'AI Tutor',
   'ai.floatingOpen': 'Open floating AI assistant',
   'ai.floatingClose': 'Minimize AI assistant',
+  'materials.preview': 'Quick preview',
+  'materials.previewLoading': 'Opening...',
+  'materials.previewTitle': 'Quick preview: {{name}}',
+  'materials.previewUnsupported': 'This file format cannot be previewed directly in the browser. Download it to open.',
+  'materials.previewExtracted': 'Extracted document text:',
 };
 
 export default en;

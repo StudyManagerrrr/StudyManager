@@ -3979,10 +3979,18 @@ function MaterialsWorkspace({
   const [dragging, setDragging] = useState(false);
   const [uploading, setUploading] = useState(false);
   const [downloadingId, setDownloadingId] = useState('');
+  const [previewingId, setPreviewingId] = useState('');
   const [deletingId, setDeletingId] = useState('');
   const [selectedStudentId, setSelectedStudentId] = useState('');
   const [sizeError, setSizeError] = useState('');
   const [actionError, setActionError] = useState<unknown>(null);
+  const [previewData, setPreviewData] = useState<{
+    item: any;
+    filename: string;
+    kind: 'pdf' | 'image' | 'text' | 'unsupported';
+    url?: string;
+    text?: string;
+  } | null>(null);
   const fileInputRef = useRef<HTMLInputElement | null>(null);
 
   useEffect(() => {
@@ -3990,6 +3998,68 @@ function MaterialsWorkspace({
       setSelectedStudentId(students[0].id);
     }
   }, [user.role, students, selectedStudentId]);
+
+  useEffect(() => {
+    const url = previewData?.url;
+    return () => {
+      if (url && typeof URL !== 'undefined' && typeof URL.revokeObjectURL === 'function') {
+        URL.revokeObjectURL(url);
+      }
+    };
+  }, [previewData?.url]);
+
+  useEffect(() => {
+    if (!previewData) return;
+    const onKeyDown = (event: KeyboardEvent) => {
+      if (event.key === 'Escape') setPreviewData(null);
+    };
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  }, [previewData]);
+
+  function detectPreviewKind(filename: string, mime?: string): 'pdf' | 'image' | 'text' | 'unsupported' {
+    const lower = (filename || '').toLowerCase();
+    const type = (mime || '').toLowerCase();
+    if (lower.endsWith('.pdf') || type === 'application/pdf') return 'pdf';
+    if (/\.(png|jpe?g|webp|gif|bmp)$/i.test(lower) || type.startsWith('image/')) return 'image';
+    if (/\.(txt|csv|md|json)$/i.test(lower) || type.startsWith('text/')) return 'text';
+    return 'unsupported';
+  }
+
+  async function previewMaterial(item: any) {
+    setActionError(null);
+    setPreviewingId(item.id);
+    try {
+      const fallbackName = item.file_name || item.title || 'material';
+      const { blob, filename } = await apiDownload(
+        `/materials/${encodeURIComponent(item.id)}/download`,
+        token,
+        fallbackName,
+      );
+      const kind = detectPreviewKind(filename || fallbackName, blob.type || item.mime_type);
+      if (kind === 'pdf') {
+        const pdfBlob = blob.type === 'application/pdf' ? blob : new Blob([blob], { type: 'application/pdf' });
+        const url = URL.createObjectURL(pdfBlob);
+        setPreviewData({ item, filename: filename || fallbackName, kind, url });
+      } else if (kind === 'image') {
+        const url = URL.createObjectURL(blob);
+        setPreviewData({ item, filename: filename || fallbackName, kind, url });
+      } else if (kind === 'text') {
+        const rawText = typeof blob.text === 'function' ? await blob.text() : '';
+        const text = rawText.length > 100_000 ? `${rawText.slice(0, 100_000)}\n…` : rawText;
+        setPreviewData({ item, filename: filename || fallbackName, kind, text });
+      } else {
+        const extracted = typeof item.extracted_text === 'string' && item.extracted_text.trim()
+          ? item.extracted_text.trim()
+          : '';
+        setPreviewData({ item, filename: filename || fallbackName, kind, text: extracted || undefined });
+      }
+    } catch (e) {
+      setActionError(e);
+    } finally {
+      setPreviewingId('');
+    }
+  }
 
   function materialStatusLabel(status?: string | null) {
     if (!status) return t('materials.status.pending');
@@ -4167,6 +4237,14 @@ function MaterialsWorkspace({
                 <button
                   type="button"
                   className="secondary"
+                  disabled={previewingId === item.id || deletingId === item.id}
+                  onClick={() => void previewMaterial(item)}
+                >
+                  <Eye size={15} /> {previewingId === item.id ? t('materials.previewLoading') : t('materials.preview')}
+                </button>
+                <button
+                  type="button"
+                  className="secondary"
                   disabled={downloadingId === item.id || deletingId === item.id}
                   onClick={() => void downloadMaterial(item)}
                 >
@@ -4191,6 +4269,84 @@ function MaterialsWorkspace({
           title={search ? t('common.noSearchResults') : t('materials.noMaterials')}
           body={search ? t('common.noSearchResultsBody') : t('materials.noMaterialsBody')}
         />
+      )}
+
+      {previewData && (
+        <div
+          className="overlay"
+          role="presentation"
+          onClick={(event) => {
+            if (event.target === event.currentTarget) setPreviewData(null);
+          }}
+        >
+          <section
+            className="modal material-preview-modal"
+            role="dialog"
+            aria-modal="true"
+            aria-label={t('materials.previewTitle', { name: previewData.filename })}
+          >
+            <div className="panel-head material-preview-head">
+              <div>
+                <p className="eyebrow">{t('materials.preview')}</p>
+                <h2>{previewData.item.title || previewData.filename}</h2>
+                <small className="muted">{previewData.filename}</small>
+              </div>
+              <div className="record-actions">
+                <button
+                  type="button"
+                  className="secondary"
+                  disabled={downloadingId === previewData.item.id}
+                  onClick={() => void downloadMaterial(previewData.item)}
+                >
+                  <Download size={15} /> {downloadingId === previewData.item.id ? t('materials.downloading') : t('materials.download')}
+                </button>
+                <button
+                  type="button"
+                  className="icon-btn"
+                  aria-label={t('common.close')}
+                  onClick={() => setPreviewData(null)}
+                >
+                  <X size={17} />
+                </button>
+              </div>
+            </div>
+            <div className="material-preview-body">
+              {previewData.kind === 'pdf' && previewData.url ? (
+                <iframe
+                  className="material-preview-frame"
+                  src={previewData.url}
+                  title={previewData.filename}
+                />
+              ) : previewData.kind === 'image' && previewData.url ? (
+                <img
+                  className="material-preview-image"
+                  src={previewData.url}
+                  alt={previewData.filename}
+                />
+              ) : previewData.kind === 'text' ? (
+                <pre className="material-preview-text">{previewData.text || t('notes.emptyContent')}</pre>
+              ) : previewData.text ? (
+                <div className="material-preview-extracted">
+                  <p className="muted">{t('materials.previewExtracted')}</p>
+                  <pre className="material-preview-text">{previewData.text}</pre>
+                </div>
+              ) : (
+                <div className="material-preview-fallback">
+                  <FileText size={32} />
+                  <p>{t('materials.previewUnsupported')}</p>
+                  <button
+                    type="button"
+                    className="primary"
+                    disabled={downloadingId === previewData.item.id}
+                    onClick={() => void downloadMaterial(previewData.item)}
+                  >
+                    <Download size={15} /> {t('materials.download')}
+                  </button>
+                </div>
+              )}
+            </div>
+          </section>
+        </div>
       )}
     </div>
   );

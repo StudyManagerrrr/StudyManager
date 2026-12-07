@@ -529,6 +529,11 @@ const vi: Record<string, string> = {
   'ai.floatingLabel': 'Trợ lý AI',
   'ai.floatingOpen': 'Mở trợ lý AI nổi',
   'ai.floatingClose': 'Thu gọn trợ lý AI',
+  'materials.preview': 'Xem nhanh',
+  'materials.previewLoading': 'Đang mở...',
+  'materials.previewTitle': 'Xem nhanh tài liệu: {{name}}',
+  'materials.previewUnsupported': 'Định dạng tệp này chưa hỗ trợ xem trực tiếp trên trình duyệt. Bạn có thể tải xuống để mở.',
+  'materials.previewExtracted': 'Nội dung văn bản đã trích xuất từ tài liệu:',
 };
 
 export default vi;

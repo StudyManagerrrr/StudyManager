@@ -988,6 +988,83 @@ header { height: 68px; background: rgba(255,255,255,.96); border-bottom: 1px sol
 .close { position: absolute; right: 16px; top: 16px; width: 34px; height: 34px; border: 0; border-radius: 8px; background: #f5f6fa; color: #737d91; display: grid; place-items: center; }
 .modal-actions { display: flex; justify-content: flex-end; gap: 8px; padding-top: 4px; }
 
+/* Quick Material Preview Modal */
+.modal.material-preview-modal {
+  width: min(920px, calc(100vw - 32px));
+  max-height: min(88vh, 840px);
+  display: flex;
+  flex-direction: column;
+  gap: 14px;
+  padding: 20px;
+}
+.material-preview-head {
+  gap: 12px;
+  align-items: flex-start;
+  flex-wrap: wrap;
+}
+.material-preview-head h2 {
+  margin: 2px 0;
+  word-break: break-word;
+}
+.material-preview-body {
+  flex: 1 1 auto;
+  min-height: 260px;
+  max-height: 68vh;
+  overflow: auto;
+  border-radius: 12px;
+  border: 1px solid var(--border);
+  background: var(--background);
+  display: flex;
+  flex-direction: column;
+}
+.material-preview-frame {
+  width: 100%;
+  height: min(64vh, 620px);
+  border: 0;
+  background: #ffffff;
+}
+.material-preview-image {
+  max-width: 100%;
+  max-height: 64vh;
+  margin: auto;
+  object-fit: contain;
+  display: block;
+}
+.material-preview-text {
+  margin: 0;
+  padding: 16px;
+  font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+  font-size: 0.88rem;
+  line-height: 1.55;
+  white-space: pre-wrap;
+  word-break: break-word;
+  color: var(--text);
+}
+.material-preview-extracted {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  padding: 14px 16px 0;
+}
+.material-preview-fallback {
+  margin: auto;
+  padding: 36px 20px;
+  display: grid;
+  justify-items: center;
+  gap: 12px;
+  text-align: center;
+  color: var(--muted);
+}
+:root[data-theme="dark"] .material-preview-body,
+[data-theme="dark"] .material-preview-body {
+  background: #0d131f;
+  border-color: #263147;
+}
+:root[data-theme="dark"] .material-preview-text,
+[data-theme="dark"] .material-preview-text {
+  color: #e7ebf5;
+}
+
 /* Floating Quick AI Chatbot */
 .floating-chat-root {
   position: fixed;

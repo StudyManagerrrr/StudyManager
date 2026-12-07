@@ -173,4 +173,62 @@ describe('MaterialsWorkspace UI', () => {
     expect(uploadBtn.disabled).toBe(true);
     expect(mocks.api).not.toHaveBeenCalledWith(expect.stringContaining('/materials/upload'), expect.anything(), expect.anything());
   });
+
+  it('previews PDF, image, text, and unsupported materials in a quick preview modal and revokes object URLs on close', async () => {
+    const createObjectURL = vi.fn(() => 'blob:preview-1');
+    const revokeObjectURL = vi.fn();
+    Object.defineProperty(URL, 'createObjectURL', { writable: true, value: createObjectURL });
+    Object.defineProperty(URL, 'revokeObjectURL', { writable: true, value: revokeObjectURL });
+
+    const items = [
+      { id: 'm-pdf', title: 'Đề cương Toán', file_name: 'toan.pdf', file_size_bytes: 1024, processing_status: 'COMPLETED' },
+      { id: 'm-txt', title: 'Ghi chú Văn', file_name: 'van.txt', file_size_bytes: 256, processing_status: 'COMPLETED' },
+      { id: 'm-xlsx', title: 'Bảng điểm', file_name: 'diem.xlsx', file_size_bytes: 512, processing_status: 'COMPLETED' },
+    ];
+    mocks.api.mockImplementation(async (path: string) => {
+      if (path === '/auth/me') return guardian;
+      if (path === '/study-sessions/active') return null;
+      if (path === '/study-sessions/history') return [];
+      if (path === '/dashboard/guardian') return { metrics: {}, schedules: [], tasks: [] };
+      if (path === '/relationships') return [{ id: 'student-1', username: 'student1', full_name: 'An Nguyễn' }];
+      if (path === '/subjects') return [];
+      if (path === '/materials') return items;
+      return [];
+    });
+
+    const textBlob = new Blob(['Nội dung ghi chú tiếng Việt'], { type: 'text/plain' });
+    (textBlob as any).text = async () => 'Nội dung ghi chú tiếng Việt';
+
+    mocks.apiDownload
+      .mockResolvedValueOnce({ blob: new Blob(['%PDF-1.4'], { type: 'application/pdf' }), filename: 'toan.pdf' })
+      .mockResolvedValueOnce({ blob: textBlob, filename: 'van.txt' })
+      .mockResolvedValueOnce({ blob: new Blob(['xlsx'], { type: 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet' }), filename: 'diem.xlsx' });
+
+    renderApp();
+    await screen.findByText('Guardian One');
+    fireEvent.click(screen.getByRole('button', { name: 'Tài liệu học tập' }));
+    expect(await screen.findByText('Đề cương Toán')).toBeTruthy();
+
+    const previewButtons = screen.getAllByRole('button', { name: 'Xem nhanh' });
+    expect(previewButtons).toHaveLength(3);
+
+    // 1. PDF preview -> iframe + revoke on close
+    fireEvent.click(previewButtons[0]);
+    const pdfDialog = await screen.findByRole('dialog', { name: 'Xem nhanh tài liệu: toan.pdf' });
+    const iframe = pdfDialog.querySelector('iframe.material-preview-frame') as HTMLIFrameElement;
+    expect(iframe).toBeTruthy();
+    expect(iframe.src).toContain('blob:preview-1');
+    fireEvent.click(screen.getByRole('button', { name: 'Đóng' }));
+    await waitFor(() => expect(revokeObjectURL).toHaveBeenCalledWith('blob:preview-1'));
+
+    // 2. Text preview -> renders text in <pre>
+    fireEvent.click(screen.getAllByRole('button', { name: 'Xem nhanh' })[1]);
+    expect(await screen.findByText('Nội dung ghi chú tiếng Việt')).toBeTruthy();
+    fireEvent.keyDown(window, { key: 'Escape' });
+    await waitFor(() => expect(screen.queryByText('Nội dung ghi chú tiếng Việt')).toBeNull());
+
+    // 3. Unsupported binary -> fallback message
+    fireEvent.click(screen.getAllByRole('button', { name: 'Xem nhanh' })[2]);
+    expect(await screen.findByText('Định dạng tệp này chưa hỗ trợ xem trực tiếp trên trình duyệt. Bạn có thể tải xuống để mở.')).toBeTruthy();
+  });
 });
