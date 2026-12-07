@@ -4273,7 +4273,7 @@ function MaterialsWorkspace({
 
       {previewData && (
         <div
-          className="overlay"
+          className="overlay material-preview-overlay"
           role="presentation"
           onClick={(event) => {
             if (event.target === event.currentTarget) setPreviewData(null);

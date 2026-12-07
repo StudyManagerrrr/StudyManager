@@ -988,30 +988,43 @@ header { height: 68px; background: rgba(255,255,255,.96); border-bottom: 1px sol
 .close { position: absolute; right: 16px; top: 16px; width: 34px; height: 34px; border: 0; border-radius: 8px; background: #f5f6fa; color: #737d91; display: grid; place-items: center; }
 .modal-actions { display: flex; justify-content: flex-end; gap: 8px; padding-top: 4px; }
 
-/* Quick Material Preview Modal */
+/* Quick Material Preview Modal (Full-screen viewer) */
+.overlay.material-preview-overlay {
+  padding: 0;
+  z-index: 120;
+}
 .modal.material-preview-modal {
-  width: min(920px, calc(100vw - 32px));
-  max-height: min(88vh, 840px);
+  width: 100vw;
+  max-width: 100vw;
+  height: 100vh;
+  height: 100dvh;
+  max-height: 100dvh;
+  border-radius: 0;
+  border: 0;
+  margin: 0;
   display: flex;
   flex-direction: column;
-  gap: 14px;
-  padding: 20px;
+  gap: 12px;
+  padding: 14px 20px 18px;
 }
 .material-preview-head {
+  flex: 0 0 auto;
   gap: 12px;
-  align-items: flex-start;
+  align-items: center;
   flex-wrap: wrap;
 }
 .material-preview-head h2 {
   margin: 2px 0;
+  font-size: 1.1rem;
   word-break: break-word;
 }
 .material-preview-body {
   flex: 1 1 auto;
-  min-height: 260px;
-  max-height: 68vh;
+  min-height: 0;
+  max-height: none;
+  height: 100%;
   overflow: auto;
-  border-radius: 12px;
+  border-radius: 10px;
   border: 1px solid var(--border);
   background: var(--background);
   display: flex;
@@ -1019,13 +1032,14 @@ header { height: 68px; background: rgba(255,255,255,.96); border-bottom: 1px sol
 }
 .material-preview-frame {
   width: 100%;
-  height: min(64vh, 620px);
+  height: 100%;
+  flex: 1 1 auto;
   border: 0;
   background: #ffffff;
 }
 .material-preview-image {
   max-width: 100%;
-  max-height: 64vh;
+  max-height: 100%;
   margin: auto;
   object-fit: contain;
   display: block;
